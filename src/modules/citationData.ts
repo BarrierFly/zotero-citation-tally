@@ -67,6 +67,25 @@ export interface IdentifierFields {
   callNumber?: string
 }
 
+/** Fields examined by {@link extractIdentifiers}, in the order they are read. */
+export const IDENTIFIER_FIELDS = ['DOI', 'archiveID', 'reportNumber', 'Extra', 'URL', 'callNumber'] as const
+
+/** Short label for an identifier in a failure reason. */
+export function describeIdentifier(identifier: ItemIdentifier): string {
+  return `${identifier.type === 'doi' ? 'DOI' : 'arXiv'} ${identifier.id}`
+}
+
+/**
+ * Explain why a source could not be queried, naming the fields that were
+ * checked and the identifiers that were found but are not usable there.
+ */
+export function describeMissingIdentifiers(database: string, identifiers: readonly ItemIdentifier[]): string {
+  if (identifiers.length === 0) {
+    return `${database}: no DOI or arXiv ID found in ${IDENTIFIER_FIELDS.join(', ')}`
+  }
+  return `${database}: no usable DOI found (${identifiers.map(describeIdentifier).join('; ')})`
+}
+
 const NEW_ARXIV_ID = /^\d{4}\.\d{4,5}(?:v\d+)?$/
 const OLD_ARXIV_ID = /^[a-z-]+(?:\.[a-z]{2})?\/\d{7}(?:v\d+)?$/i
 const DOI_PATTERN = /^10\.\d{4,9}\/\S+$/i

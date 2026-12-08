@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   colorSchemePrefToLightMode,
+  describeMissingIdentifiers,
   extractIdentifiers,
   formatDate,
   normalizeArxivId,
@@ -82,6 +83,18 @@ test('extractIdentifiers reads arXiv IDs from the usual fields without duplicate
   assert.equal(identifiers.length, 1)
   assert.equal(identifiers[0].type, 'arxiv')
   assert.equal(identifiers[0].id, '2201.02177')
+})
+
+test('describeMissingIdentifiers names the checked fields and found identifiers', () => {
+  assert.equal(
+    describeMissingIdentifiers('Crossref', []),
+    'Crossref: no DOI or arXiv ID found in DOI, archiveID, reportNumber, Extra, URL, callNumber',
+  )
+  const identifiers = extractIdentifiers({ doi: '10.48550/arXiv.2201.02177' })
+  assert.equal(
+    describeMissingIdentifiers('OpenAlex', identifiers),
+    'OpenAlex: no usable DOI found (DOI 10.48550/arXiv.2201.02177; arXiv 2201.02177)',
+  )
 })
 
 test('parseExtra understands current and legacy entry formats', () => {

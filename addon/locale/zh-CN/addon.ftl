@@ -38,6 +38,24 @@ progress-step-querying = 正在等待 { $displayName } 返回结果…
 progress-step-rate-limit = 触发速率限制，等待 { $seconds } 秒后查询 { $displayName }…
 progress-step-saving = 正在写入条目…
 progress-step-avgcite-reading = 正在读取条目中的引用数据…
+progress-step-failed = { $source } 失败：{ $reason }
+progress-failures-detail = 有 { $count } 个来源查询失败，详细原因见单独窗口。
+
+# 引用查询失败详情
+failure-report-window-title = 引用查询失败详情
+failure-report-title = 引用查询失败详情
+failure-report-summary = 共 { $count } 次查询失败
+failure-report-hint = 每行列出条目、来源、结果以及查询返回的具体原因。
+failure-report-column-item = 条目
+failure-report-column-source = 来源
+failure-report-column-status = 结果
+failure-report-column-reason = 原因
+failure-report-status-not-found = 未找到
+failure-report-status-api-error = 接口错误
+failure-report-status-no-identifier = 无标识符
+failure-report-status-rate-limited = 触发速率限制
+failure-report-status-backoff = 退避跳过
+failure-report-status-item-error = 条目错误
 
 # Auto-update messages
 auto-update-title = { $addonName } - 自动更新中 (点击隐藏)

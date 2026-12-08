@@ -2,8 +2,11 @@ import { getString } from '../utils/locale'
 import { getPref } from '../utils/prefs'
 
 import { DATABASE_IDS, parseExtra } from './citationData'
+import { getFailureSourceName, showFailureReport, truncateText } from './failureReport'
 import { Helpers, safeChangeLine, type StepReporter, updateItem } from './citationTally'
 import { IgnoredItemsStore } from './ignoredItems'
+
+import type { FailureDetail } from './failureReport'
 
 import type { DatabaseId } from './citationData'
 
@@ -34,6 +37,7 @@ let autoUpdateIndex = 0
 let autoUpdateProgressWindow: any = null
 let autoUpdateRetryCount = 0
 let autoUpdateUpdatedCount = 0
+let autoFailures: FailureDetail[] = []
 
 function getCutoffMonths(): number {
   const parsed = parseInt(getPref('autoUpdateCutoff') || '', 10)
@@ -244,6 +248,7 @@ function resetAutoUpdateState(): void {
   autoUpdateIndex = 0
   autoUpdateRetryCount = 0
   autoUpdateUpdatedCount = 0
+  autoFailures = []
 }
 
 /**
@@ -329,6 +334,7 @@ async function startAutomaticUpdate(silent: boolean = false, ignoreAutoUpdateMod
     autoUpdateIndex = 0
     autoUpdateRetryCount = 0
     autoUpdateUpdatedCount = 0
+    autoFailures = []
 
     if (!silent && autoUpdateProgressWindow) {
       safeChangeLine(autoUpdateProgressWindow, {
@@ -401,9 +407,25 @@ async function processAutoUpdateQueue(silent: boolean = false): Promise<void> {
         ? undefined
         : (text: string) => safeChangeLine(autoUpdateProgressWindow, { text, idx: AUTO_PROGRESS_LINE_STEP })
 
+    const onFailure = (failure: FailureDetail): void => {
+      autoFailures.push(failure)
+      if (!silent && autoUpdateProgressWindow) {
+        safeChangeLine(autoUpdateProgressWindow, {
+          text: getString('progress-step-failed', {
+            args: {
+              source: getFailureSourceName(failure.source),
+              reason: truncateText(failure.reason, 180),
+            },
+          }),
+          type: 'fail',
+          idx: AUTO_PROGRESS_LINE_STEP,
+        })
+      }
+    }
+
     let outcome: Awaited<ReturnType<typeof updateItem>> | null = null
     try {
-      outcome = await updateItem(item, databases, true, true, false, onStep)
+      outcome = await updateItem(item, databases, true, true, false, onStep, onFailure)
     } catch (error) {
       ztoolkit.log('Auto update error:', error)
     }
@@ -452,6 +474,11 @@ function finishAutomaticUpdate(errorMessage?: string, silent: boolean = false) {
 
   closeProgressWindow()
 
+  const failures = autoFailures.slice()
+  if (failures.length > 0) {
+    showFailureReport(failures)
+  }
+
   // Show completion message
   if (!silent && addon.data.alive) {
     const completionWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
@@ -470,6 +497,12 @@ function finishAutomaticUpdate(errorMessage?: string, silent: boolean = false) {
         text: getString('auto-update-completed', { args: { updated: updatedCount, total: totalCount } }),
         type: 'success',
         progress: 100,
+      })
+    }
+    if (failures.length > 0) {
+      completionWindow.createLine({
+        text: getString('progress-failures-detail', { args: { count: failures.length } }),
+        type: 'fail',
       })
     }
     completionWindow.show()

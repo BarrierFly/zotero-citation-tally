@@ -38,6 +38,24 @@ progress-step-querying = Waiting for { $displayName } response…
 progress-step-rate-limit = Rate limit: waiting { $seconds }s before querying { $displayName }…
 progress-step-saving = Saving result to the item…
 progress-step-avgcite-reading = Reading citation data from the item…
+progress-step-failed = { $source } failed: { $reason }
+progress-failures-detail = { $count } source lookup(s) failed. Reasons are shown in a separate window.
+
+# Citation lookup failure report
+failure-report-window-title = Citation lookup failures
+failure-report-title = Citation lookup failures
+failure-report-summary = { $count } failed lookup(s)
+failure-report-hint = Each row gives the item, source, result, and the detailed reason returned by the lookup.
+failure-report-column-item = Item
+failure-report-column-source = Source
+failure-report-column-status = Result
+failure-report-column-reason = Reason
+failure-report-status-not-found = Not found
+failure-report-status-api-error = API error
+failure-report-status-no-identifier = No identifier
+failure-report-status-rate-limited = Rate limited
+failure-report-status-backoff = Backoff
+failure-report-status-item-error = Item error
 
 # Auto-update messages
 auto-update-title = { $addonName } - Autoupdating (Click to Hide)

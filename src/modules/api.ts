@@ -10,6 +10,14 @@ import { Core, DBInterface, Helpers, updateItem } from './citationTally'
 import { parseExtra, sortableNumber, sortableNumberToNumber } from './citationData'
 import { IgnoredItemsStore } from './ignoredItems'
 import { startAutomaticUpdate } from './citationAutoupdate'
+import {
+  buildFailureReportHtml,
+  getFailureReportStrings,
+  getFailureSourceName,
+  showFailureReport,
+} from './failureReport'
+
+import type { FailureDetail } from './failureReport'
 
 export const api = {
   citationData: {
@@ -49,6 +57,15 @@ export const api = {
   backoff: {
     isBlocked: (itemID: number, database: string) => IgnoredItemsStore.isBlocked(itemID, database),
     clear: (itemID: number, database?: string) => IgnoredItemsStore.clear(itemID, database),
+  },
+  failures: {
+    /** HTML for the failure report, without opening a window. */
+    render: (failures: FailureDetail[]) =>
+      buildFailureReportHtml(failures, getFailureReportStrings(failures.length), getFailureSourceName),
+    /** Show the same scrollable report the update run shows. */
+    show: (failures: FailureDetail[]) => showFailureReport(failures),
+    /** One-line summary of the failures collected by `items.updateItem`. */
+    lines: (failures: FailureDetail[]) => failures.map((failure) => `${failure.source}: ${failure.reason}`),
   },
   scan: {
     /** Runs the same outdated-item scan as the Tools menu entry. */

@@ -198,6 +198,10 @@ function onShutdown(): void {
     ztoolkit.unregisterAll()
     UIRegistrar.unregisterZotero7Menus()
     addon.data.dialog?.window?.close()
+    for (const dialog of addon.data.failureDialogs || []) {
+      dialog.window?.close()
+    }
+    addon.data.failureDialogs?.clear()
   } catch (e) {
     ztoolkit.log('Error during shutdown cleanup:', e)
   }

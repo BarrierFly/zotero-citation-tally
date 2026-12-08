@@ -23,6 +23,7 @@ class Addon {
       rows?: Record<string, string>[]
     }
     dialog?: DialogHelper
+    failureDialogs?: Set<DialogHelper>
   }
   // Lifecycle hooks
   public hooks: typeof hooks
@@ -36,6 +37,7 @@ class Addon {
       env: __env__,
       initialized: false,
       ztoolkit: createZToolkit(),
+      failureDialogs: new Set(),
     }
     this.hooks = hooks
     this.api = api

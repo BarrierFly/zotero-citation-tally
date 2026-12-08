@@ -61,6 +61,8 @@ export async function getJson(url: string, timeoutMs = 20_000): Promise<HttpResu
   try {
     return { status, data: JSON.parse(raw) }
   } catch {
-    return { status, data: null }
+    // Keep the parse failure visible: otherwise the caller sees an empty body
+    // and reports "not found" for what is actually a broken API response.
+    return { status, data: null, error: `invalid JSON body (HTTP ${status})` }
   }
 }

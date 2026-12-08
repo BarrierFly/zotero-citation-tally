@@ -5,22 +5,27 @@ import {
   colorSchemePrefToLightMode,
   DATABASE_IDS,
   DATABASE_STORAGE_NAMES,
+  describeIdentifier,
+  describeMissingIdentifiers,
   extractIdentifiers,
   formatDate,
   normalizeArxivId,
   normalizeDoi,
   parseExtra,
   pickLatestEntry,
+  requiredRetryDays,
   semanticScholarArxivPath,
   SORT_EMPTY_KEY,
   sortableNumber,
   sortableNumberToNumber,
   trimExtraHistory,
 } from './citationData'
+import { formatFailureLine, getFailureSourceName, showFailureReport, truncateText } from './failureReport'
 import { getJson } from './http'
 import { IgnoredItemsStore } from './ignoredItems'
 
-import type { DatabaseId, ParsedExtra } from './citationData'
+import type { DatabaseId, ItemIdentifier, ParsedExtra } from './citationData'
+import type { FailureDetail, FailureStatus } from './failureReport'
 
 // Default rate limits per database (in milliseconds)
 const DEFAULT_RATE_LIMITS: Record<string, number> = {
@@ -41,6 +46,10 @@ class RateLimitManager {
   private static multipliers: Record<string, number> = {}
   private static lastRequestTime: Record<string, number> = {}
 
+  static getMultiplier(database: string): number {
+    return this.multipliers[database] || 1
+  }
+
   static getDelay(database: string): number {
     const baseLimits = getPref('rateLimits')
     let baseDelay: number
@@ -56,8 +65,7 @@ class RateLimitManager {
       baseDelay = DEFAULT_RATE_LIMITS[database] || 1000
     }
 
-    const multiplier = this.multipliers[database] || 1
-    return baseDelay * multiplier
+    return baseDelay * this.getMultiplier(database)
   }
 
   static handleRateLimit(database: string): void {
@@ -89,7 +97,7 @@ class RateLimitManager {
 
     if (timeSinceLastRequest < delay) {
       const waitTime = delay - timeSinceLastRequest
-      ztoolkit.log(`Rate limiting ${database}: waiting ${waitTime}ms (${this.multipliers[database] || 1}x multiplier)`)
+      ztoolkit.log(`Rate limiting ${database}: waiting ${waitTime}ms (${this.getMultiplier(database)}x multiplier)`)
       // Tell the progress window which API we are waiting for, so a long pause
       // is not mistaken for a hang.
       reporter?.(rateLimitStepText(database, waitTime))
@@ -124,6 +132,14 @@ export interface UpdateOutcome {
   /** At least one source failed for a temporary reason and may be retried. */
   transient: boolean
   statuses: Record<string, LookupResult['status']>
+  /** One entry per failed item/source pair, with the reason for the failure. */
+  failures: FailureDetail[]
+}
+
+function recordFailure(outcome: UpdateOutcome, failure: FailureDetail, onFailure?: (f: FailureDetail) => void): void {
+  outcome.failures.push(failure)
+  ztoolkit.log(`Citation failure - ${formatFailureLine(failure, getFailureSourceName(failure.source))}`)
+  onFailure?.(failure)
 }
 
 // Schedule periodic cleanup. A 30-day `setTimeout` overflows the 32-bit timer
@@ -180,14 +196,7 @@ const operationNameCache = new Map<string, string>()
 function getOperationName(key: string): string {
   const cached = operationNameCache.get(key)
   if (cached) return cached
-  const nameMap = {
-    crossref: 'database-crossref',
-    inspire: 'database-inspire',
-    semanticscholar: 'database-semanticscholar',
-    openalex: 'database-openalex',
-  } as const
-  const fluentId = nameMap[key as keyof typeof nameMap]
-  const name = fluentId ? getString(fluentId) : key
+  const name = getFailureSourceName(key)
   operationNameCache.set(key, name)
   return name
 }
@@ -393,6 +402,27 @@ class Helpers {
   static getItemIdentifier(item: Zotero.Item): { type: string; id: string } | null {
     const identifiers = this.getAllItemIdentifiers(item)
     return identifiers.length > 0 ? identifiers[0] : null
+  }
+
+  /**
+   * DOI usable by Crossref/OpenAlex. arXiv DOIs are only arXiv identifiers —
+   * those sources resolve the bare arXiv ID instead, and reporting "no DOI"
+   * for an item whose DOI is an arXiv DOI would be misleading.
+   */
+  static getDoiIdentifier(item: Zotero.Item): ItemIdentifier | null {
+    const identifiers = this.getAllItemIdentifiers(item) as ItemIdentifier[]
+    return (
+      identifiers.find((identifier) => identifier.type === 'doi' && !/^10\.48550\/arxiv\./i.test(identifier.id)) || null
+    )
+  }
+
+  /** Title for failure reports; item fields may throw for unloaded items. */
+  static getSafeTitle(item: Zotero.Item): string {
+    try {
+      return item.getField('title') || ''
+    } catch {
+      return ''
+    }
   }
 
   static getDatabasePrefArray(): string[] {
@@ -810,6 +840,11 @@ function parseCount(value: unknown): number | null {
   return null
 }
 
+/** One failed identifier attempt, kept for the failure report. */
+function identifierAttempt(identifier: ItemIdentifier, detail: string): string {
+  return `${describeIdentifier(identifier)} → ${truncateText(detail, 160)}`
+}
+
 class DBInterface {
   /**
    * Get citation count from Crossref
@@ -827,11 +862,18 @@ class DBInterface {
    * @returns LookupResult with count and status
    */
   static async getCrossrefCountEnhanced(item: Zotero.Item, reporter?: StepReporter): Promise<LookupResult> {
-    const identifier = Helpers.getItemIdentifier(item)
-    const doi = identifier?.type === 'doi' ? normalizeDoi(identifier.id) : null
+    const identifier = Helpers.getDoiIdentifier(item)
+    if (!identifier) {
+      const reason = describeMissingIdentifiers('Crossref', Helpers.getAllItemIdentifiers(item) as ItemIdentifier[])
+      return { count: -1, status: 'no_identifier', message: reason }
+    }
+    const doi = normalizeDoi(identifier.id)
     if (!doi) {
-      ztoolkit.log('Citation debug - No DOI found for item:', item.id)
-      return { count: -1, status: 'no_identifier', message: 'No DOI found' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: `Crossref: invalid DOI ${truncateText(identifier.id, 80)}`,
+      }
     }
 
     await RateLimitManager.waitForRateLimit('crossref', reporter)
@@ -845,27 +887,46 @@ class DBInterface {
     const { status, data, error } = await getJson(url)
 
     if (status === 0) {
-      return { count: -1, status: 'api_error', message: error || 'Crossref request failed' }
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `Crossref request failed for DOI ${doi}: ${error || 'no response'}`,
+      }
     }
     if (status === 404) {
-      return { count: 0, status: 'not_found', message: 'DOI not found in Crossref' }
+      return { count: 0, status: 'not_found', message: `Crossref: DOI ${doi} not found (HTTP 404)` }
     }
     if (status === 429) {
       RateLimitManager.handleRateLimit('crossref')
-      return { count: -1, status: 'rate_limited', message: 'API rate limit exceeded' }
+      return {
+        count: -1,
+        status: 'rate_limited',
+        message: `Crossref rate limit for DOI ${doi} (HTTP 429); delay now ${RateLimitManager.getMultiplier('crossref').toFixed(1)}x`,
+      }
     }
     if (status < 200 || status >= 300) {
-      return { count: -1, status: 'api_error', message: `Crossref HTTP ${status}` }
+      return { count: -1, status: 'api_error', message: `Crossref returned HTTP ${status} for DOI ${doi}` }
+    }
+    if (error) {
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `Crossref response for DOI ${doi} could not be parsed: ${error}`,
+      }
     }
 
     const items = data?.message?.items
     if (!Array.isArray(items) || items.length === 0) {
-      return { count: 0, status: 'not_found', message: 'DOI not found in Crossref' }
+      return { count: 0, status: 'not_found', message: `Crossref returned no works for DOI ${doi}` }
     }
 
     const count = parseCount(items[0]?.['is-referenced-by-count'])
     if (count === null) {
-      return { count: -1, status: 'api_error', message: 'Invalid citation count in Crossref response' }
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `Crossref work for DOI ${doi} has no valid is-referenced-by-count`,
+      }
     }
 
     RateLimitManager.handleSuccess('crossref')
@@ -888,12 +949,16 @@ class DBInterface {
    * @returns LookupResult with count and status
    */
   static async getInspireCountEnhanced(item: Zotero.Item, reporter?: StepReporter): Promise<LookupResult> {
-    const identifiers = Helpers.getAllItemIdentifiers(item)
+    const identifiers = Helpers.getAllItemIdentifiers(item) as ItemIdentifier[]
     if (identifiers.length === 0) {
-      ztoolkit.log('Citation debug - No DOI or arXiv ID found for item:', item.id)
-      return { count: -1, status: 'no_identifier', message: 'No DOI or arXiv ID found' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: describeMissingIdentifiers('INSPIRE', identifiers),
+      }
     }
 
+    const attempts: string[] = []
     let sawNotFound = false
     let sawApiError = false
     let sawIdentifier = false
@@ -905,6 +970,7 @@ class DBInterface {
       if (identifier.type === 'doi') {
         const doi = normalizeDoi(identifier.id)
         if (!doi) {
+          attempts.push(identifierAttempt(identifier, 'invalid DOI'))
           sawApiError = true
           continue
         }
@@ -921,25 +987,37 @@ class DBInterface {
       const { status, data, error } = await getJson(url)
 
       if (status === 0) {
-        ztoolkit.log(`INSPIRE request for ${identifier.type} ID ${identifier.id} failed:`, error)
+        attempts.push(identifierAttempt(identifier, `request failed: ${error || 'no response'}`))
         sawApiError = true
         continue
       }
       if (status === 404) {
+        attempts.push(identifierAttempt(identifier, 'HTTP 404 not found'))
         sawNotFound = true
         continue
       }
       if (status === 429) {
         RateLimitManager.handleRateLimit('inspire')
-        return { count: -1, status: 'rate_limited', message: 'API rate limit exceeded' }
+        return {
+          count: -1,
+          status: 'rate_limited',
+          message: `INSPIRE rate limit for ${describeIdentifier(identifier)} (HTTP 429); delay now ${RateLimitManager.getMultiplier('inspire').toFixed(1)}x`,
+        }
       }
       if (status < 200 || status >= 300) {
+        attempts.push(identifierAttempt(identifier, `HTTP ${status}`))
+        sawApiError = true
+        continue
+      }
+      if (error) {
+        attempts.push(identifierAttempt(identifier, `invalid JSON response: ${error}`))
         sawApiError = true
         continue
       }
 
       const count = parseCount(data?.metadata?.citation_count)
       if (count === null) {
+        attempts.push(identifierAttempt(identifier, 'missing or invalid metadata.citation_count'))
         sawApiError = true
         continue
       }
@@ -949,15 +1027,19 @@ class DBInterface {
     }
 
     if (!sawIdentifier) {
-      return { count: -1, status: 'no_identifier', message: 'No valid DOI or arXiv ID found' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: `INSPIRE: no valid identifier could be built (${attempts.join('; ')})`,
+      }
     }
     if (sawApiError) {
-      return { count: -1, status: 'api_error', message: 'INSPIRE request failed' }
+      return { count: -1, status: 'api_error', message: `INSPIRE lookups failed: ${attempts.join('; ')}` }
     }
     if (sawNotFound) {
-      return { count: 0, status: 'not_found', message: 'No valid identifiers found in INSPIRE' }
+      return { count: 0, status: 'not_found', message: `INSPIRE found no record: ${attempts.join('; ')}` }
     }
-    return { count: -1, status: 'api_error', message: 'Unexpected INSPIRE result' }
+    return { count: -1, status: 'api_error', message: `INSPIRE returned no usable result (${attempts.join('; ')})` }
   }
 
   /**
@@ -976,12 +1058,16 @@ class DBInterface {
    * @returns LookupResult with count and status
    */
   static async getSemanticScholarCountEnhanced(item: Zotero.Item, reporter?: StepReporter): Promise<LookupResult> {
-    const identifiers = Helpers.getAllItemIdentifiers(item)
+    const identifiers = Helpers.getAllItemIdentifiers(item) as ItemIdentifier[]
     if (identifiers.length === 0) {
-      ztoolkit.log('Citation debug - No DOI or arXiv ID found for item:', item.id)
-      return { count: -1, status: 'no_identifier', message: 'No DOI or arXiv ID found' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: describeMissingIdentifiers('Semantic Scholar', identifiers),
+      }
     }
 
+    const attempts: string[] = []
     let sawNotFound = false
     let sawApiError = false
     let sawIdentifier = false
@@ -994,6 +1080,7 @@ class DBInterface {
       } else {
         const doi = normalizeDoi(identifier.id)
         if (!doi) {
+          attempts.push(identifierAttempt(identifier, 'invalid DOI'))
           sawApiError = true
           continue
         }
@@ -1003,6 +1090,7 @@ class DBInterface {
           // the equivalent `arXiv:<id>` form.
           const arxivId = normalizeArxivId(arxivFromDoi[1])
           if (!arxivId) {
+            attempts.push(identifierAttempt(identifier, 'arXiv DOI has no valid arXiv ID'))
             sawApiError = true
             continue
           }
@@ -1021,25 +1109,37 @@ class DBInterface {
       const { status, data, error } = await getJson(url)
 
       if (status === 0) {
-        ztoolkit.log(`Semantic Scholar request for ${identifier.type} ID ${identifier.id} failed:`, error)
+        attempts.push(identifierAttempt(identifier, `request failed: ${error || 'no response'}`))
         sawApiError = true
         continue
       }
       if (status === 404) {
+        attempts.push(identifierAttempt(identifier, 'HTTP 404 not found'))
         sawNotFound = true
         continue
       }
       if (status === 429) {
         RateLimitManager.handleRateLimit('semanticscholar')
-        return { count: -1, status: 'rate_limited', message: 'API rate limit exceeded' }
+        return {
+          count: -1,
+          status: 'rate_limited',
+          message: `Semantic Scholar rate limit for ${describeIdentifier(identifier)} (HTTP 429); delay now ${RateLimitManager.getMultiplier('semanticscholar').toFixed(1)}x`,
+        }
       }
       if (status < 200 || status >= 300) {
+        attempts.push(identifierAttempt(identifier, `HTTP ${status}`))
+        sawApiError = true
+        continue
+      }
+      if (error) {
+        attempts.push(identifierAttempt(identifier, `invalid JSON response: ${error}`))
         sawApiError = true
         continue
       }
 
       const count = parseCount(data?.citationCount)
       if (count === null) {
+        attempts.push(identifierAttempt(identifier, 'missing or invalid citationCount'))
         sawApiError = true
         continue
       }
@@ -1049,15 +1149,23 @@ class DBInterface {
     }
 
     if (!sawIdentifier) {
-      return { count: -1, status: 'no_identifier', message: 'No valid DOI or arXiv ID found' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: `Semantic Scholar: no valid identifier could be built (${attempts.join('; ')})`,
+      }
     }
     if (sawApiError) {
-      return { count: -1, status: 'api_error', message: 'Semantic Scholar request failed' }
+      return { count: -1, status: 'api_error', message: `Semantic Scholar lookups failed: ${attempts.join('; ')}` }
     }
     if (sawNotFound) {
-      return { count: 0, status: 'not_found', message: 'No valid identifiers found in Semantic Scholar' }
+      return { count: 0, status: 'not_found', message: `Semantic Scholar found no paper: ${attempts.join('; ')}` }
     }
-    return { count: -1, status: 'api_error', message: 'Unexpected Semantic Scholar result' }
+    return {
+      count: -1,
+      status: 'api_error',
+      message: `Semantic Scholar returned no usable result (${attempts.join('; ')})`,
+    }
   }
 
   /**
@@ -1076,11 +1184,21 @@ class DBInterface {
    * @returns LookupResult with count, status, and optional FWCI
    */
   static async getOpenAlexCountEnhanced(item: Zotero.Item, reporter?: StepReporter): Promise<LookupResult> {
-    const identifier = Helpers.getItemIdentifier(item)
-    const doi = identifier?.type === 'doi' ? normalizeDoi(identifier.id) : null
+    const identifier = Helpers.getDoiIdentifier(item)
+    if (!identifier) {
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: describeMissingIdentifiers('OpenAlex', Helpers.getAllItemIdentifiers(item) as ItemIdentifier[]),
+      }
+    }
+    const doi = normalizeDoi(identifier.id)
     if (!doi) {
-      ztoolkit.log('Citation debug - No DOI found for OpenAlex lookup:', item.id)
-      return { count: -1, status: 'no_identifier', message: 'No DOI found (OpenAlex requires DOI)' }
+      return {
+        count: -1,
+        status: 'no_identifier',
+        message: `OpenAlex: invalid DOI ${truncateText(identifier.id, 80)}`,
+      }
     }
 
     await RateLimitManager.waitForRateLimit('openalex', reporter)
@@ -1090,29 +1208,45 @@ class DBInterface {
     const { status, data, error } = await getJson(url)
 
     if (status === 0) {
-      return { count: -1, status: 'api_error', message: error || 'OpenAlex request failed' }
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `OpenAlex request failed for DOI ${doi}: ${error || 'no response'}`,
+      }
     }
     if (status === 404) {
-      return { count: 0, status: 'not_found', message: 'DOI not found in OpenAlex' }
+      return { count: 0, status: 'not_found', message: `OpenAlex: DOI ${doi} not found (HTTP 404)` }
     }
     if (status === 429) {
       RateLimitManager.handleRateLimit('openalex')
-      return { count: -1, status: 'rate_limited', message: 'OpenAlex API rate limit exceeded' }
+      return {
+        count: -1,
+        status: 'rate_limited',
+        message: `OpenAlex rate limit for DOI ${doi} (HTTP 429); delay now ${RateLimitManager.getMultiplier('openalex').toFixed(1)}x`,
+      }
     }
     if (status < 200 || status >= 300) {
-      return { count: -1, status: 'api_error', message: `OpenAlex HTTP ${status}` }
+      return { count: -1, status: 'api_error', message: `OpenAlex returned HTTP ${status} for DOI ${doi}` }
     }
-    if (data === null) {
-      return { count: -1, status: 'api_error', message: 'OpenAlex API response parsing failed' }
+    if (error) {
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `OpenAlex response for DOI ${doi} could not be parsed: ${error}`,
+      }
     }
 
-    const count = parseCount(data.cited_by_count)
-    const fwciValue = parseCount(data.fwci)
+    const count = parseCount(data?.cited_by_count)
+    const fwciValue = parseCount(data?.fwci)
     if (count === null && fwciValue === null) {
-      if (data.cited_by_count === undefined && data.fwci === undefined) {
-        return { count: 0, status: 'not_found', message: 'No data in OpenAlex response' }
+      if (data?.cited_by_count === undefined && data?.fwci === undefined) {
+        return { count: 0, status: 'not_found', message: `OpenAlex response for DOI ${doi} contains no citation data` }
       }
-      return { count: -1, status: 'api_error', message: 'Invalid citation data in OpenAlex response' }
+      return {
+        count: -1,
+        status: 'api_error',
+        message: `OpenAlex response for DOI ${doi} has invalid cited_by_count/fwci`,
+      }
     }
 
     RateLimitManager.handleSuccess('openalex')
@@ -1180,14 +1314,25 @@ async function fetchOnAddItems(ids: number[]): Promise<void> {
 }
 
 async function updateNewItemsSilently(items: Zotero.Item[]): Promise<void> {
+  const failures: FailureDetail[] = []
   for (const item of items) {
     if (!addon.data.alive) return
     try {
-      await updateItem(item, undefined, true, false, false)
+      const outcome = await updateItem(item, undefined, true, false, false)
+      failures.push(...outcome.failures)
     } catch (e) {
       ztoolkit.log('Fetch-on-add failed for item:', item.id, e)
+      failures.push({
+        itemID: item.id,
+        itemTitle: Helpers.getSafeTitle(item),
+        source: 'item',
+        status: 'item_error',
+        reason: `Fetch-on-add failed: ${String(e)}`,
+      })
     }
   }
+  // One report for the whole add batch, not one popup per newly added item.
+  showFailureReport(failures)
 }
 
 // Progress window tracking
@@ -1196,6 +1341,8 @@ let currentIndex = -1
 let totalItems = 0
 let itemsToUpdate: Zotero.Item[] = []
 let updatedCount = 0
+// Failures of the current manual run. Reported once when the queue empties.
+let manualFailures: FailureDetail[] = []
 // Incremented on every new manual run. In-flight callbacks from a superseded
 // run (user started another update) check it and bail out, so two chains cannot
 // interleave and close each other's progress window.
@@ -1278,6 +1425,7 @@ function resetState() {
   totalItems = 0
   itemsToUpdate = []
   updatedCount = 0
+  manualFailures = []
 }
 
 /**
@@ -1349,7 +1497,7 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
     if (!silent) {
       const successWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
         closeOnClick: true,
-        closeTime: 4000,
+        closeTime: 5000,
       })
 
       successWindow.createLine({
@@ -1357,8 +1505,17 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
         type: 'success',
         progress: 100,
       })
+      if (manualFailures.length > 0) {
+        successWindow.createLine({
+          text: getString('progress-failures-detail', { args: { count: manualFailures.length } }),
+          type: 'fail',
+        })
+      }
       successWindow.show()
     }
+    const failures = manualFailures.slice()
+    manualFailures = []
+    showFailureReport(failures)
     return
   }
 
@@ -1388,8 +1545,27 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
           safeChangeLine(progressWindow, { text, idx: PROGRESS_LINE_STEP })
         }
 
+  // Show the reason on the running progress window as soon as a source fails,
+  // and keep it for the end-of-run report.
+  const onFailure = (failure: FailureDetail): void => {
+    if (runToken !== manualRunToken) return
+    manualFailures.push(failure)
+    if (!silent && progressWindow) {
+      safeChangeLine(progressWindow, {
+        text: getString('progress-step-failed', {
+          args: {
+            source: getFailureSourceName(failure.source),
+            reason: truncateText(failure.reason, 180),
+          },
+        }),
+        type: 'fail',
+        idx: PROGRESS_LINE_STEP,
+      })
+    }
+  }
+
   // Process current item
-  void updateItem(item, operations, silent, false, true, onStep, runToken) // Manual updates don't respect unlisted cache
+  void updateItem(item, operations, silent, false, true, onStep, onFailure, runToken) // Manual updates don't respect unlisted cache
 }
 
 /**
@@ -1402,6 +1578,7 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
  *   they would silently process leftovers of the last manual run.
  * @param onStep Optional callback receiving a localized description of the current
  *   lookup step (e.g. which database is queried or rate-limit waited on).
+ * @param onFailure Called once per failed item/source pair with its reason.
  * @param runToken Token of the manual run that queued this item (see manualRunToken).
  *   Defaults are only used by callers that drive their own queue.
  */
@@ -1412,9 +1589,10 @@ async function updateItem(
   isAutoUpdate: boolean = false,
   advanceQueue: boolean = true,
   onStep?: StepReporter,
+  onFailure?: (failure: FailureDetail) => void,
   runToken: number = manualRunToken,
 ): Promise<UpdateOutcome> {
-  const outcome: UpdateOutcome = { success: false, wrote: false, transient: false, statuses: {} }
+  const outcome: UpdateOutcome = { success: false, wrote: false, transient: false, statuses: {}, failures: [] }
 
   try {
     if (!addon.data.alive) return outcome
@@ -1422,7 +1600,17 @@ async function updateItem(
 
     const databases = Helpers.getDatabaseArray(operations)
     if (databases.length === 0) {
-      ztoolkit.log('Citation debug - No databases configured, skipping item:', item.id)
+      recordFailure(
+        outcome,
+        {
+          itemID: item.id,
+          itemTitle: Helpers.getSafeTitle(item),
+          source: 'settings',
+          status: 'item_error',
+          reason: 'No citation sources are configured in preferences',
+        },
+        onFailure,
+      )
       return outcome
     }
 
@@ -1431,7 +1619,18 @@ async function updateItem(
       // Manual updates bypass the backoff; automatic updates respect it.
       if (isAutoUpdate && IgnoredItemsStore.isBlocked(item.id, operation)) {
         outcome.statuses[operation] = 'not_found'
-        ztoolkit.log(`Citation debug - Skipping ${operation} for item ${item.id} (backoff active)`)
+        const entry = IgnoredItemsStore.get(item.id, operation)
+        recordFailure(
+          outcome,
+          {
+            itemID: item.id,
+            itemTitle: Helpers.getSafeTitle(item),
+            source: operation,
+            status: 'backoff',
+            reason: `Skipped by automatic backoff: confirmed not found on ${entry?.lastChecked || 'an earlier run'}; retry allowed after ${requiredRetryDays(entry?.count || 0)} days (manual update bypasses this)`,
+          },
+          onFailure,
+        )
         continue
       }
 
@@ -1463,19 +1662,39 @@ async function updateItem(
           fwci: result.fwci,
         })
         outcome.success = true
-      } else if (result.status === 'not_found') {
+        continue
+      }
+
+      // Every non-successful source lookup becomes a visible failure record,
+      // not just a line in the debug log.
+      let reason = result.message || 'No reason returned by the lookup'
+      if (result.status === 'success') {
+        reason = `Lookup returned a negative citation count (${result.count})`
+      }
+      if (result.status === 'not_found') {
         // Only a confirmed 404, and only from automatic runs, may increase the
         // persistent backoff. Manual checks must not make future auto-updates
         // slower, and transient failures must not be remembered as 404s.
         if (isAutoUpdate) {
+          const nextCount = (IgnoredItemsStore.get(item.id, operation)?.count || 0) + 1
           IgnoredItemsStore.markNotFound(item.id, operation)
+          reason += `; automatic retry after ${requiredRetryDays(nextCount)} days`
         }
       } else if (result.status === 'rate_limited' || result.status === 'api_error') {
         outcome.transient = true
-        ztoolkit.log(`Citation debug - ${operation} temporary failure for item ${item.id}: ${result.message}`)
-      } else if (result.status === 'no_identifier') {
-        ztoolkit.log(`Citation debug - ${operation} has no applicable identifier for item ${item.id}`)
       }
+
+      recordFailure(
+        outcome,
+        {
+          itemID: item.id,
+          itemTitle: Helpers.getSafeTitle(item),
+          source: operation,
+          status: (result.status === 'success' ? 'api_error' : result.status) as FailureStatus,
+          reason,
+        },
+        onFailure,
+      )
     }
 
     if (data.length > 0) {
@@ -1493,6 +1712,17 @@ async function updateItem(
   } catch (e) {
     ztoolkit.log('Error updating citation count for item', e)
     outcome.transient = true
+    recordFailure(
+      outcome,
+      {
+        itemID: item?.id ?? -1,
+        itemTitle: item ? Helpers.getSafeTitle(item) : '',
+        source: 'item',
+        status: 'item_error',
+        reason: `Unexpected error while updating citations: ${e instanceof Error ? e.message : String(e)}`,
+      },
+      onFailure,
+    )
   } finally {
     // Process next item in the manual queue. Deferred by a macrotask rather
     // than called inline: a run where every item fails synchronously would

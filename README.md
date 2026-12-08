@@ -18,6 +18,7 @@ This is a plugin for [Zotero](https://www.zotero.org), a research source managem
 - **Startup retally** - Optionally refreshes outdated citations when Zotero starts
 - **Visual integration** - Adds sortable "Citations", "FWCI", and "AvgCite/Yr" columns to the item list
 - **Multiple databases** - Queries Crossref, Semantic Scholar, INSPIRE, and OpenAlex
+- **Failure details** - Every failed item/source pair is reported with the HTTP status, network error, or other reason that caused the failure
 - **Per-source updates** - Right-click menu entries update selected items from one source or from all configured sources
 - **Adaptive rate limiting** - Adjusts request delays when an API reports rate limiting
 - **Persistent storage** - Stores citation data in the item's Extra field, so it syncs with the library
@@ -101,7 +102,7 @@ After installation, the plugin adds its columns and menu entries. Citation data 
 
 - **No citation data found**: The plugin needs a DOI or arXiv ID. Web pages, theses, and older publications without a digital identifier usually have no match in these databases.
 - **Rate limiting**: Requests are spaced with base delays (Crossref, INSPIRE, OpenAlex: 1 s; Semantic Scholar: 3 s). After a `429` response the delay is multiplied by 1.5 (up to 10×) and gradually reduced after successful requests. Large batch updates can take a while but run in the background.
-- **Network issues**: Ensure Zotero has internet access and that a firewall or proxy is not blocking the APIs. A failed request is retried a few times per item during automatic updates; it is never stored as a permanent "not found".
+- **Network issues**: Ensure Zotero has internet access and that a firewall or proxy is not blocking the APIs. A failed request is retried a few times per item during automatic updates; it is never stored as a permanent "not found". The detailed reason appears in the progress window and in the failure report opened after the run.
 - **Missing group-library data**: Startup retally scans group libraries, but Zotero must have synced those libraries before the scan begins.
 
 </details>
@@ -128,6 +129,10 @@ A successful lookup clears the record for that source. Transient failures (netwo
 - OpenAlex: 1 second
 - On rate limiting, the delay increases by 1.5× up to 10×; successful requests reduce it by 0.9×.
 - The limits are built in; there is no UI for editing them yet.
+
+### Failure Reporting
+
+Every failed item/source pair during a citation run is collected with a specific reason: the HTTP status or network error from the API, the identifier that was tried, a malformed response field, a rate limit, or a skipped automatic retry while not-found backoff is active. The progress window shows the reason as soon as it happens, and a scrollable report opens when the run finishes. Automatic retries that fail for the same reason are collapsed into one row with a `×N` count. The report also opens for silent fetch-on-add and startup/update runs when lookups fail.
 
 ### Data Storage
 
@@ -236,6 +241,11 @@ await api.items.updateItem(item, ['crossref'])
 
 // The Tools-menu retally, run silently
 await api.scan.retallyOutdated()
+
+// Failure details from an update (rendered HTML is safe to inspect or embed)
+const { failures } = await api.items.updateItem(item, ['crossref'])
+api.failures.lines(failures)
+api.failures.render(failures)
 ```
 
 ### Column sorting
