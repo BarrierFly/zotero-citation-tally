@@ -10,6 +10,7 @@ import {
   normalizeDatabaseName,
   normalizeDoi,
   parseExtra,
+  parsePublicationDate,
   pickLatestEntry,
   requiredRetryDays,
   semanticScholarArxivPath,
@@ -116,6 +117,50 @@ test('parseExtra understands current and legacy entry formats', () => {
   assert.equal(parsed.citations.openalex?.value, 7)
   assert.equal(parsed.fwci.openalex?.value, 1.25)
   assert.equal(parsed.avgCite.crossref?.value, 2.5)
+})
+
+test('parseExtra still reads the legacy "Citation Count:" line', () => {
+  // Older releases wrote this form; the average-citations run must not skip
+  // such an item as "no citation data".
+  const parsed = parseExtra('Citation Count: 42 (Crossref) [2026-01-02]')
+  assert.equal(parsed.citations.crossref?.value, 42)
+  assert.equal(parsed.citations.crossref?.date, '2026-01-02')
+})
+
+test('trimExtraHistory treats "Citation Count:" as citation history too', () => {
+  const lines = ['User note']
+  for (let index = 0; index < 25; index++) {
+    lines.push(`Citation Count: ${index} (Crossref) [2025-01-02]`)
+  }
+  const result = trimExtraHistory(lines.join('\n'), 20).split('\n')
+  assert.equal(result[0], 'User note')
+  assert.equal(result.filter((line) => line.includes('(Crossref)')).length, 20)
+})
+
+test('parsePublicationDate keeps the fixed formats', () => {
+  assert.deepEqual(parsePublicationDate('2020-05-15'), { year: 2020, month: 5, day: 15 })
+  assert.deepEqual(parsePublicationDate('2020/05/15'), { year: 2020, month: 5, day: 15 })
+  assert.deepEqual(parsePublicationDate('2020-05'), { year: 2020, month: 5, day: null })
+  assert.deepEqual(parsePublicationDate('2020'), { year: 2020, month: 0, day: null })
+  assert.equal(parsePublicationDate(''), null)
+  assert.equal(parsePublicationDate(undefined), null)
+})
+
+test('parsePublicationDate reads month names and free-form text', () => {
+  assert.deepEqual(parsePublicationDate('15 May 2020'), { year: 2020, month: 5, day: 15 })
+  assert.deepEqual(parsePublicationDate('May 2020'), { year: 2020, month: 5, day: null })
+  assert.deepEqual(parsePublicationDate('Published: 2020年5月15日'), { year: 2020, month: 5, day: 15 })
+  assert.deepEqual(parsePublicationDate('Spring 2020 (revised)'), { year: 2020, month: 0, day: null })
+  // Day-month-year and year-month-day must both work.
+  assert.deepEqual(parsePublicationDate('15.05.2020'), { year: 2020, month: 5, day: 15 })
+  assert.deepEqual(parsePublicationDate('2020.05.15'), { year: 2020, month: 5, day: 15 })
+})
+
+test('parsePublicationDate rejects impossible calendar dates instead of guessing', () => {
+  // 2020-31-31 has a valid year but no valid month/day pair; the cascade must
+  // fall back to the year rather than invent 31 December.
+  assert.deepEqual(parsePublicationDate('2020-31-31'), { year: 2020, month: 0, day: null })
+  assert.equal(parsePublicationDate('no digits at all'), null)
 })
 
 test('parseExtra keeps the newest dated entry for each source', () => {

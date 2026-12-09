@@ -12,6 +12,7 @@ import {
   normalizeArxivId,
   normalizeDoi,
   parseExtra,
+  parsePublicationDate,
   pickLatestEntry,
   requiredRetryDays,
   semanticScholarArxivPath,
@@ -26,6 +27,7 @@ import { IgnoredItemsStore } from './ignoredItems'
 
 import type { DatabaseId, ItemIdentifier, ParsedExtra } from './citationData'
 import type { FailureDetail, FailureStatus } from './failureReport'
+import type { FluentMessageId } from '../../typings/i10n'
 
 // Default rate limits per database (in milliseconds)
 const DEFAULT_RATE_LIMITS: Record<string, number> = {
@@ -123,6 +125,10 @@ export interface LookupResult {
  * (e.g. which database is being queried or waited on).
  */
 type StepReporter = (text: string) => void
+
+/** Why one item was skipped by the average-citations-per-year run. */
+export type AvgCiteSkipReason =
+  'no_citation_data' | 'no_publication_date' | 'invalid_value' | 'already_up_to_date' | 'not_editable' | 'save_failed'
 
 export interface UpdateOutcome {
   /** At least one configured database returned usable data. */
@@ -643,39 +649,10 @@ class Core {
    * Extract publication date from a Zotero item's date field.
    * Returns year, month (1-12), and optionally day for precise age calculation.
    * @param item Zotero item
-   * @returns Object with year, month, day fields, or null if year unparseable
+   * @returns Object with year, month, day fields, or null if unparseable
    */
   static getPublicationDate(item: Zotero.Item): { year: number; month: number; day: number | null } | null {
-    const dateStr = item.getField('date')
-    if (!dateStr) return null
-
-    // Try YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
-    const fullDateMatch = dateStr.match(/\b(1[0-9]{3}|20[0-9]{2}|2100)[-/.](\d{1,2})[-/.](\d{1,2})\b/)
-    if (fullDateMatch) {
-      const year = parseInt(fullDateMatch[1], 10)
-      const month = parseInt(fullDateMatch[2], 10)
-      const day = parseInt(fullDateMatch[3], 10)
-      if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-        return { year, month, day }
-      }
-    }
-
-    // Try YYYY-MM or YYYY/MM
-    const yearMonthMatch = dateStr.match(/\b(1[0-9]{3}|20[0-9]{2}|2100)[-/.](\d{1,2})\b/)
-    if (yearMonthMatch) {
-      const year = parseInt(yearMonthMatch[1], 10)
-      const month = parseInt(yearMonthMatch[2], 10)
-      if (month >= 1 && month <= 12) {
-        return { year, month, day: null }
-      }
-    }
-
-    // Fallback: bare 4-digit year
-    const yearMatch = dateStr.match(/\b(1[0-9]{3}|20[0-9]{2}|2100)\b/)
-    if (yearMatch) {
-      return { year: parseInt(yearMatch[1], 10), month: 0, day: null }
-    }
-    return null
+    return parsePublicationDate(item.getField('date'))
   }
 
   /**
@@ -701,27 +678,35 @@ class Core {
   }
 
   /**
-   * Compute the average citations per year entry for an item without saving.
-   * Uses the latest citation count (across all sources) divided by years since publication.
-   * The endpoint for the time span is the citation count's own date (when the citation
-   * data was fetched), not the current date — this keeps the metric stable and meaningful
-   * even if the user recomputes it long after fetching.
+   * Compute the average citations per year entry for an item without saving,
+   * together with the reason when nothing can be computed.
+   *
+   * Uses the latest citation count (across all sources) divided by years since
+   * publication. The endpoint for the time span is the citation count's own date
+   * (when the citation data was fetched), not the current date — this keeps the
+   * metric stable and meaningful even if the user recomputes it long after
+   * fetching. The separate reason is what lets a batch run tell the user which
+   * items were skipped instead of silently reporting "0 items updated".
+   *
    * @param item Zotero item
    * @param extraOverride Extra text to use instead of the item's in-memory value
-   * @returns the new Extra entry, or null if it cannot/should not be computed
+   * @returns the new Extra entry, or the reason it could not be produced
    */
-  static computeAvgCiteEntry(item: Zotero.Item, extraOverride?: string): string | null {
+  static computeAvgCiteResult(
+    item: Zotero.Item,
+    extraOverride?: string,
+  ): { entry: string | null; reason?: AvgCiteSkipReason } {
     const extra = extraOverride ?? (item.getField('extra') || '')
     const citationInfo = Core.findLatestCitationFromExtra(extra)
     if (!citationInfo) {
       ztoolkit.log('AvgCite debug - No citation data found for item:', item.id)
-      return null
+      return { entry: null, reason: 'no_citation_data' }
     }
 
     const pubDate = Core.getPublicationDate(item)
     if (pubDate === null) {
       ztoolkit.log('AvgCite debug - No publication year for item:', item.id)
-      return null
+      return { entry: null, reason: 'no_publication_date' }
     }
 
     // Parse the citation's date as the endpoint for the time span.
@@ -757,6 +742,12 @@ class Core {
     // Floor at ~1 month (0.08 year) to prevent inflated averages for brand-new papers
     yearsSincePub = Math.max(0.08, yearsSincePub)
     const avgCite = citationInfo.count / yearsSincePub
+    // A non-finite value must never be written: the entry could not be read
+    // back, and extraForWrite would keep appending new lines every run.
+    if (!Number.isFinite(avgCite)) {
+      ztoolkit.log('AvgCite debug - Non-finite average for item:', item.id, avgCite)
+      return { entry: null, reason: 'invalid_value' }
+    }
 
     const storageName = DATABASE_STORAGE_NAMES[citationInfo.sourceName as DatabaseId] || citationInfo.sourceName
     const newEntry = `AvgCite: ${avgCite.toFixed(2)} (${storageName}) [${dateStr}]`
@@ -764,10 +755,22 @@ class Core {
     const extras = extra.split('\n')
     if (extras.includes(newEntry)) {
       ztoolkit.log('AvgCite debug - Skipping exact duplicate:', newEntry)
-      return null
+      return { entry: null, reason: 'already_up_to_date' }
     }
 
-    return newEntry
+    return { entry: newEntry }
+  }
+
+  /**
+   * Compute the average citations per year entry for an item without saving.
+   * Thin wrapper around {@link computeAvgCiteResult} for callers that only need
+   * the entry (e.g. the public API).
+   * @param item Zotero item
+   * @param extraOverride Extra text to use instead of the item's in-memory value
+   * @returns the new Extra entry, or null if it cannot/should not be computed
+   */
+  static computeAvgCiteEntry(item: Zotero.Item, extraOverride?: string): string | null {
+    return Core.computeAvgCiteResult(item, extraOverride).entry
   }
 
   /**
@@ -1357,6 +1360,85 @@ const PROGRESS_LINE_STEP = 1
 // and then yields, so the progress counter can repaint between chunks. Kept
 // small so the counter advances in visible steps on large selections.
 const SAVE_CHUNK_SIZE = 5
+
+/**
+ * Save one chunk of computed AvgCite entries.
+ *
+ * A single non-editable item (e.g. one from a read-only group library) used to
+ * throw inside the transaction and roll back the whole chunk, which also stopped
+ * every later chunk. Each item is now written in its own short transaction, so
+ * one failure only costs that item, and the caller receives the per-item reason.
+ */
+async function saveAvgCiteChunk(chunk: { item: Zotero.Item; entry: string }[]): Promise<{
+  written: Zotero.Item[]
+  failed: { item: Zotero.Item; reason: AvgCiteSkipReason; error?: unknown }[]
+}> {
+  const written: Zotero.Item[] = []
+  const failed: { item: Zotero.Item; reason: AvgCiteSkipReason; error?: unknown }[] = []
+
+  for (const { item, entry } of chunk) {
+    if (!isItemEditable(item)) {
+      // Checking before touching the transaction keeps the log honest: the item
+      // was refused, it did not fail halfway through a write.
+      ztoolkit.log('AvgCite debug - Item is not editable:', item.id)
+      failed.push({ item, reason: 'not_editable' })
+      continue
+    }
+
+    try {
+      await withExtraWriteLock(() =>
+        Zotero.DB.executeTransaction(async () => {
+          await Core.storeAvgCiteEntry(item, entry)
+        }),
+      )
+      written.push(item)
+    } catch (error) {
+      ztoolkit.log('AvgCite debug - Could not save item:', item.id, error)
+      failed.push({ item, reason: 'save_failed', error })
+      // Restore the in-memory Extra text so it matches the rolled-back database
+      // row; later runs must not base a calculation on a phantom modification.
+      try {
+        const stored = await readStoredExtra(item, 'AvgCite debug')
+        if (stored !== null && item.hasChanged()) item.setField('extra', stored)
+      } catch (reloadError) {
+        ztoolkit.log('AvgCite debug - Failed to reload item:', item.id, reloadError)
+      }
+    }
+  }
+
+  return { written, failed }
+}
+
+/** `item.isEditable()` throws for items whose library is not loaded; treat that as writable. */
+function isItemEditable(item: Zotero.Item): boolean {
+  try {
+    return item.isEditable()
+  } catch {
+    return true
+  }
+}
+
+/** Localized reason for one skipped or failed AvgCite item. */
+function avgCiteFailure(item: Zotero.Item, reason: AvgCiteSkipReason, error?: unknown): FailureDetail {
+  return {
+    itemID: item.id,
+    itemTitle: Helpers.getSafeTitle(item),
+    source: 'avgcite',
+    status: 'item_error',
+    reason: getString(AVG_CITE_SKIP_MESSAGES[reason], {
+      args: error === undefined ? undefined : { detail: truncateText(String(error), 160) },
+    }),
+  }
+}
+
+const AVG_CITE_SKIP_MESSAGES: Record<AvgCiteSkipReason, FluentMessageId> = {
+  no_citation_data: 'avgcite-skip-no-citation-data',
+  no_publication_date: 'avgcite-skip-no-publication-date',
+  invalid_value: 'avgcite-skip-invalid-value',
+  already_up_to_date: 'avgcite-skip-already-up-to-date',
+  not_editable: 'avgcite-skip-not-editable',
+  save_failed: 'avgcite-skip-save-failed',
+}
 
 /**
  * Change a line of a progress window, ignoring failures.
@@ -2292,6 +2374,11 @@ class UX {
     )
 
     const pending: { item: Zotero.Item; entry: string }[] = []
+    // Items the run could not compute, with a per-item reason. Every one of
+    // them ends up in the failure report; the previous version only logged them
+    // and still told the user the run succeeded.
+    const skipped: { item: Zotero.Item; reason: AvgCiteSkipReason }[] = []
+    let alreadyUpToDate = 0
 
     // The run has two phases; split the bar between them so it keeps moving
     // during the write phase instead of sitting at 100%.
@@ -2316,11 +2403,18 @@ class UX {
       // Compute from the text that the write will actually use, so a stale
       // in-memory Extra cannot produce an entry based on outdated citations.
       const baseExtra = await extraForWrite(item, 'AvgCite debug')
-      const entry = Core.computeAvgCiteEntry(item, baseExtra)
-      if (entry) pending.push({ item, entry })
+      const result = Core.computeAvgCiteResult(item, baseExtra)
+      if (result.entry) {
+        pending.push({ item, entry: result.entry })
+      } else if (result.reason === 'already_up_to_date') {
+        alreadyUpToDate++
+      } else if (result.reason) {
+        skipped.push({ item, reason: result.reason })
+      }
     }
 
     let updatedCount = 0
+    const saveFailures: { item: Zotero.Item; reason: AvgCiteSkipReason; error?: unknown }[] = []
     if (pending.length > 0) {
       // The compute loop is over, so the status line would otherwise stay frozen
       // at "item N of N" for the whole write phase. Show write progress instead.
@@ -2342,43 +2436,19 @@ class UX {
       // microtasks, so the UI never repaints and the counter appears stuck at 0.
       // Committing per chunk also keeps transactions short.
       let committed = 0
-      try {
-        for (let offset = 0; offset < pending.length; offset += SAVE_CHUNK_SIZE) {
-          const chunk = pending.slice(offset, offset + SAVE_CHUNK_SIZE)
-          await withExtraWriteLock(() =>
-            Zotero.DB.executeTransaction(async () => {
-              for (const { item, entry } of chunk) {
-                await Core.storeAvgCiteEntry(item, entry)
-              }
-            }),
-          )
-          committed += chunk.length
-          safeChangeLine(progressWindow, {
-            text: getString('progress-saving-counter', { args: { current: committed, total: pending.length } }),
-            progress: COMPUTE_PHASE_SHARE + Math.round((committed / pending.length) * (100 - COMPUTE_PHASE_SHARE)),
-            idx: PROGRESS_LINE_STATUS,
-          })
-          // Yield a macrotask so the counter above actually becomes visible.
-          await yieldToUI()
-        }
-        updatedCount = pending.length
-      } catch (e) {
-        ztoolkit.log('AvgCite debug - Batch save failed:', e)
-        // Already-committed chunks stay saved; reload the rest so their in-memory
-        // Extra text matches the database again.
-        for (const { item } of pending.slice(committed)) {
-          try {
-            // The failed chunk was rolled back, so the database still holds the
-            // previous Extra text. Restore it for the following chunks too: they
-            // were never written, but their in-memory Extra may already carry a
-            // pending modification from a previous failed attempt.
-            const stored = await readStoredExtra(item, 'AvgCite debug')
-            if (stored !== null) item.setField('extra', stored)
-          } catch (reloadError) {
-            ztoolkit.log('AvgCite debug - Failed to reload item:', item.id, reloadError)
-          }
-        }
-        updatedCount = committed
+      for (let offset = 0; offset < pending.length; offset += SAVE_CHUNK_SIZE) {
+        const chunk = pending.slice(offset, offset + SAVE_CHUNK_SIZE)
+        const outcome = await saveAvgCiteChunk(chunk)
+        updatedCount += outcome.written.length
+        saveFailures.push(...outcome.failed)
+        committed += chunk.length
+        safeChangeLine(progressWindow, {
+          text: getString('progress-saving-counter', { args: { current: committed, total: pending.length } }),
+          progress: COMPUTE_PHASE_SHARE + Math.round((committed / pending.length) * (100 - COMPUTE_PHASE_SHARE)),
+          idx: PROGRESS_LINE_STATUS,
+        })
+        // Yield a macrotask so the counter above actually becomes visible.
+        await yieldToUI()
       }
     }
 
@@ -2388,16 +2458,36 @@ class UX {
       ztoolkit.log('Failed to close progress window:', e)
     }
 
-    const successWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
+    const failures: FailureDetail[] = [
+      ...skipped.map(({ item, reason }) => avgCiteFailure(item, reason)),
+      ...saveFailures.map(({ item, reason, error }) => avgCiteFailure(item, reason, error)),
+    ]
+
+    const summaryWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
       closeOnClick: true,
-      closeTime: 4000,
+      closeTime: failures.length > 0 ? -1 : 5000,
     })
-    successWindow.createLine({
+    summaryWindow.createLine({
       text: getString('progress-avgcite-updated', { args: { count: updatedCount } }),
-      type: 'success',
+      type: updatedCount > 0 ? 'success' : failures.length > 0 ? 'fail' : 'default',
       progress: 100,
     })
-    successWindow.show()
+    if (alreadyUpToDate > 0) {
+      summaryWindow.createLine({
+        text: getString('progress-avgcite-up-to-date', { args: { count: alreadyUpToDate } }),
+        type: 'default',
+      })
+    }
+    if (failures.length > 0) {
+      summaryWindow.createLine({
+        text: getString('progress-avgcite-failed-detail', { args: { count: failures.length } }),
+        type: 'fail',
+      })
+    }
+    summaryWindow.show()
+    if (failures.length === 0) summaryWindow.startCloseTimer(5000)
+
+    showFailureReport(failures, 'avgcite')
   }
 }
 

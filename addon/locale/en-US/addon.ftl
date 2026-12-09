@@ -40,6 +40,22 @@ progress-step-saving = Saving result to the item…
 progress-step-avgcite-reading = Reading citation data from the item…
 progress-step-failed = { $source } failed: { $reason }
 progress-failures-detail = { $count } source lookup(s) failed. Reasons are shown in a separate window.
+progress-avgcite-up-to-date = Already up to date: { $count } item(s).
+progress-avgcite-failed-detail = { $count } item(s) were skipped or failed; reasons are shown in a separate window.
+
+# Average citations per year: per-item reasons
+avgcite-skip-no-citation-data = No recognizable citation line in Extra (accepted: “Citations: N (Source) [date]” or “Citation Count: N (Source) [date]”)
+avgcite-skip-no-publication-date = The item's Date field does not contain a usable year
+avgcite-skip-invalid-value = The computed value is not a finite number, so nothing was written
+avgcite-skip-already-up-to-date = This exact entry already exists in Extra
+avgcite-skip-not-editable = The item is in a read-only library and cannot be modified
+avgcite-skip-save-failed = Saving failed: { $detail }
+
+# Average citations per year: reasons report
+avgcite-report-window-title = Average citations per year: skipped items
+avgcite-report-title = Average citations per year: skipped items
+avgcite-report-summary = { $count } item(s) were not updated
+avgcite-report-hint = Each row gives the item and the reason it could not be updated.
 
 # Citation lookup failure report
 failure-report-window-title = Citation lookup failures
@@ -73,6 +89,7 @@ database-crossref = Crossref
 database-inspire = INSPIRE
 database-semanticscholar = SemanticScholar
 database-openalex = OpenAlex
+database-avgcite = AvgCite/Yr
 
 # Column and tooltip
 column-citations = Citations

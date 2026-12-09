@@ -15,6 +15,7 @@ This is a plugin for [Zotero](https://www.zotero.org), a research source managem
 - **Citation tracking** - Fetches citation counts when new items are added (optional)
 - **Field-Weighted Citation Impact (FWCI)** - Displays FWCI from OpenAlex alongside citation counts
 - **Average Citations Per Year** - Computes and displays a locally-calculated average citations per year (年均引用)
+- **Skip reasons** - When an item cannot get an average-citations value, the reason (no citation line, no publication year, read-only library, …) is listed in a report instead of being silently dropped
 - **Startup retally** - Optionally refreshes outdated citations when Zotero starts
 - **Visual integration** - Adds sortable "Citations", "FWCI", and "AvgCite/Yr" columns to the item list
 - **Multiple databases** - Queries Crossref, Semantic Scholar, INSPIRE, and OpenAlex
@@ -70,6 +71,9 @@ After installation, the plugin adds its columns and menu entries. Citation data 
 
 - **Compute average citations/year**: Right-click → "更新年均引用" / "Update Avg Citations/Year"
   - Computed locally from existing citation data and the item's publication date.
+  - Items that cannot be updated are not dropped silently: the summary says how many were written, how many were already up to date, and how many were skipped, and a report lists the reason for each skipped item.
+  - A read-only library item no longer cancels the rest of the batch.
+  - The publication date is read from the item's `Date` field; month names and free-form text (`15 May 2020`, `2020年5月15日`, `05.2020`) are understood, and an undated year is used as a last resort.
 
 - **Retally outdated citations**: Tools menu → "Retally outdated item citations"
   - Runs the same outdated-item scan as the startup retally, but can be triggered at any time and works regardless of the automatic-update setting.
@@ -143,6 +147,8 @@ Citations: 42 (Crossref) [2025-01-02]
 FWCI: 1.25 (OpenAlex) [2025-01-02]
 AvgCite: 3.50 (Crossref) [2025-01-02]
 ```
+
+- The legacy `Citation Count: 42 (Crossref) [2025-01-02]` form, written by older releases and sibling plugins, is still recognized when reading and when capping history.
 
 - Existing user lines in Extra are never removed.
 - At most 20 plugin-generated lines are kept per entry type and source; the oldest are dropped first.

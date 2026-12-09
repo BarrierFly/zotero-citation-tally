@@ -26,6 +26,7 @@ const SOURCE_KEYS: Record<string, FluentMessageId> = {
   inspire: 'database-inspire',
   semanticscholar: 'database-semanticscholar',
   openalex: 'database-openalex',
+  avgcite: 'database-avgcite',
 }
 
 const STATUS_KEYS: Record<FailureStatus, FluentMessageId> = {
@@ -42,10 +43,22 @@ export function getFailureSourceName(source: string): string {
   return key ? getString(key) : source
 }
 
-export function getFailureReportStrings(count: number): FailureReportStrings {
+export function getFailureReportStrings(count: number, scope: 'lookup' | 'avgcite' = 'lookup'): FailureReportStrings {
   const statuses = {} as Record<FailureStatus, string>
   for (const status of Object.keys(STATUS_KEYS) as FailureStatus[]) {
     statuses[status] = getString(STATUS_KEYS[status])
+  }
+  if (scope === 'avgcite') {
+    return {
+      title: getString('avgcite-report-title'),
+      summary: getString('avgcite-report-summary', { args: { count } }),
+      hint: getString('avgcite-report-hint'),
+      item: getString('failure-report-column-item'),
+      source: getString('failure-report-column-source'),
+      status: getString('failure-report-column-status'),
+      reason: getString('failure-report-column-reason'),
+      statuses,
+    }
   }
   return {
     title: getString('failure-report-title'),
@@ -60,10 +73,10 @@ export function getFailureReportStrings(count: number): FailureReportStrings {
 }
 
 /**
- * Open a scrollable report listing every failed item/source pair of a run.
+ * Open a scrollable report listing every skipped/failed item of a run.
  * Never throws: a reporting failure must not abort an already-finished update.
  */
-export function showFailureReport(failures: readonly FailureDetail[]): void {
+export function showFailureReport(failures: readonly FailureDetail[], scope: 'lookup' | 'avgcite' = 'lookup'): void {
   if (failures.length === 0 || !addon.data.alive) return
 
   try {
@@ -78,7 +91,11 @@ export function showFailureReport(failures: readonly FailureDetail[]): void {
         overflow: 'auto',
       },
       properties: {
-        innerHTML: buildFailureReportHtml(failures, getFailureReportStrings(failures.length), getFailureSourceName),
+        innerHTML: buildFailureReportHtml(
+          failures,
+          getFailureReportStrings(failures.length, scope),
+          getFailureSourceName,
+        ),
       },
     })
     dialog.setDialogData({
@@ -86,7 +103,7 @@ export function showFailureReport(failures: readonly FailureDetail[]): void {
         addon.data.failureDialogs?.delete(dialog)
       },
     })
-    dialog.open(getString('failure-report-window-title'), {
+    dialog.open(getString(scope === 'avgcite' ? 'avgcite-report-window-title' : 'failure-report-window-title'), {
       width: 860,
       height: 660,
       resizable: true,

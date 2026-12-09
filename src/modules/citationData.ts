@@ -262,6 +262,13 @@ export function parsePluginLine(line: string): ParsedExtraLine | null {
     const database = normalizeDatabaseName(match[1])
     return database ? { kind: 'citations', database } : null
   }
+  // Legacy `Citation Count: N (db)` lines are handled like `Citations: N (db)`
+  // so the history cap applies to them as well.
+  match = /^Citation\s*Count:\s*\d+\s*\(([^)]+)\)/i.exec(trimmed)
+  if (match) {
+    const database = normalizeDatabaseName(match[1])
+    return database ? { kind: 'citations', database } : null
+  }
   match = /^\d+\s+citations\s*\(([^)]+)\)/i.exec(trimmed)
   if (match) {
     const database = normalizeDatabaseName(match[1])
@@ -294,6 +301,13 @@ function parseCitationsLine(line: string): { database: DatabaseId; count: number
   let database: DatabaseId | null = null
   let count: number | null = null
   let dateRaw: string | undefined
+
+  if (!match) {
+    // Older releases and sibling plugins wrote `Citation Count: N (db) [date]`.
+    // Those lines were valid citation records, so keep reading libraries that
+    // still contain them instead of dropping the whole item.
+    match = /^Citation\s*Count:\s*(\d+)\s*\(([^)]+)\)(?:\s*\[([^\]]+)\])?/i.exec(trimmed)
+  }
 
   if (match) {
     database = normalizeDatabaseName(match[2])
@@ -421,6 +435,177 @@ export function trimExtraHistory(extra: string, maxPerSource = MAX_HISTORY_PER_S
 
 export function formatDate(date: Date = new Date()): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
+/** Parsed publication date. `month === 0` means only the year is known. */
+export interface PublicationDate {
+  year: number
+  month: number
+  day: number | null
+}
+
+const MIN_YEAR = 1000
+const MAX_YEAR = 2100
+
+const MONTH_NAMES: Record<string, number> = {
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+}
+
+function isYearToken(token: string): boolean {
+  return /^\d{4}$/.test(token) && Number(token) >= MIN_YEAR && Number(token) <= MAX_YEAR
+}
+
+/** Month number for a numeric or English month token, or null. */
+function monthFromToken(token: string): number | null {
+  if (/^\d{1,2}$/.test(token)) {
+    const value = Number(token)
+    return value >= 1 && value <= 12 ? value : null
+  }
+  return MONTH_NAMES[token.toLowerCase()] ?? null
+}
+
+function daysInMonth(year: number, month: number): number {
+  return new Date(Date.UTC(year, month, 0)).getUTCDate()
+}
+
+function isRealDate(year: number, month: number, day: number): boolean {
+  return day >= 1 && day <= daysInMonth(year, month)
+}
+
+/**
+ * Split a free-form date into runs of digits and runs of letters. CJK date
+ * markers (年/月/日/号) are treated as separators so `2020年5月15日` tokenizes
+ * like `2020-05-15`.
+ */
+export function tokenizeDate(value: string): string[] {
+  return (value.replace(/[年月日号]/g, ' ').match(/\p{L}+|\p{N}+/gu) || []).map((token) => token.trim())
+}
+
+/**
+ * Best reading of a three-token window as a calendar date, or null.
+ *
+ * The year is whichever token is a four-digit year. Of the remaining two the
+ * month is the month name, else the only value that can be a month (> 12 is a
+ * day). When both could be a month, the token that follows a leading year is
+ * the month (Y-M-D); a trailing year is read as D-M-Y. Both orders are checked
+ * against the calendar so `15.05.2020` and `2020.05.15` both resolve.
+ */
+function dateFromWindow(tokens: string[], start: number): PublicationDate | null {
+  const window = tokens.slice(start, start + 3)
+  const yearIndex = window.findIndex(isYearToken)
+  if (yearIndex === -1) return null
+  const year = Number(window[yearIndex])
+  const rest = window.map((token, index) => ({ token, index })).filter((entry) => entry.index !== yearIndex)
+
+  const named = rest.filter((entry) => monthFromToken(entry.token) !== null && !/^\d{1,2}$/.test(entry.token))
+  const numeric = rest.filter((entry) => /^\d{1,2}$/.test(entry.token))
+
+  let month: number | null = null
+  let day: number | null = null
+
+  if (named.length === 1) {
+    month = monthFromToken(named[0].token)
+    day = numeric.length === 1 ? Number(numeric[0].token) : null
+  } else if (numeric.length === 2) {
+    const [first, second] = numeric.map((entry) => Number(entry.token))
+    // Within the window, "closer to the year" token is the month when the year
+    // leads (Y-M-D); otherwise the remaining order is day-month-year.
+    const monthFirst = yearIndex === 0 ? first : second
+    const dayValue = yearIndex === 0 ? second : first
+    if (monthFromToken(String(monthFirst)) !== null) {
+      month = monthFirst
+      day = dayValue
+    }
+  }
+
+  if (month === null || day === null) return null
+  if (month < 1 || month > 12 || !isRealDate(year, month, day)) return null
+  return { year, month, day }
+}
+
+/** Best reading of a two-token window as year + month, or null. */
+function yearMonthFromWindow(tokens: string[], start: number): PublicationDate | null {
+  const window = tokens.slice(start, start + 2)
+  const yearIndex = window.findIndex(isYearToken)
+  if (yearIndex === -1) return null
+  const year = Number(window[yearIndex])
+  const other = window[1 - yearIndex]
+  const month = monthFromToken(other)
+  if (month === null) return null
+  return { year, month, day: null }
+}
+
+/**
+ * Parse a Zotero `date` field into the most precise publication date the text
+ * supports.
+ *
+ * The fixed formats (`YYYY-MM-DD`, `YYYY-MM`, bare `YYYY`) are tried first to
+ * keep existing behaviour. Free-form text then goes through a token cascade: a
+ * three-token window as year-month-day, else a two-token window as year-month,
+ * else a single token as year. The earliest window that yields a valid calendar
+ * date wins, since a Zotero date field normally starts with the date.
+ */
+export function parsePublicationDate(value: string | null | undefined): PublicationDate | null {
+  const dateStr = String(value ?? '').trim()
+  if (!dateStr) return null
+
+  // YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD
+  const fullDateMatch = dateStr.match(/\b(1[0-9]{3}|20[0-9]{2}|2100)[-/.](\d{1,2})[-/.](\d{1,2})\b/)
+  if (fullDateMatch) {
+    const year = parseInt(fullDateMatch[1], 10)
+    const month = parseInt(fullDateMatch[2], 10)
+    const day = parseInt(fullDateMatch[3], 10)
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, month, day }
+    }
+  }
+
+  // YYYY-MM, YYYY/MM
+  const yearMonthMatch = dateStr.match(/\b(1[0-9]{3}|20[0-9]{2}|2100)[-/.](\d{1,2})\b/)
+  if (yearMonthMatch) {
+    const year = parseInt(yearMonthMatch[1], 10)
+    const month = parseInt(yearMonthMatch[2], 10)
+    if (month >= 1 && month <= 12) {
+      return { year, month, day: null }
+    }
+  }
+
+  const tokens = tokenizeDate(dateStr)
+  for (let start = 0; start + 3 <= tokens.length; start++) {
+    const parsed = dateFromWindow(tokens, start)
+    if (parsed) return parsed
+  }
+  for (let start = 0; start + 2 <= tokens.length; start++) {
+    const parsed = yearMonthFromWindow(tokens, start)
+    if (parsed) return parsed
+  }
+  for (const token of tokens) {
+    if (isYearToken(token)) return { year: Number(token), month: 0, day: null }
+  }
+  return null
 }
 
 /**

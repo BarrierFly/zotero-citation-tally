@@ -14,3 +14,9 @@
   to `eslint-plugin-import-x` or an upstream fix.
 - the Zotero 7 menu icon is omitted (Zotero 7 has no `16/universal` icon set);
   a per-version icon map could give it one.
+- the average-citations run writes one short transaction per item so a read-only
+  item cannot roll back the whole chunk; batching those commits again would need
+  Zotero to expose a way to skip `isEditable()` for a single item.
+- `AvgCite` entries are keyed by the citation line's own date, so a re-run after
+  a citation update with an unchanged date is reported as "already up to date"
+  rather than writing a new line.

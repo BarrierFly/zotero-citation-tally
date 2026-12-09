@@ -40,6 +40,22 @@ progress-step-saving = 正在写入条目…
 progress-step-avgcite-reading = 正在读取条目中的引用数据…
 progress-step-failed = { $source } 失败：{ $reason }
 progress-failures-detail = 有 { $count } 个来源查询失败，详细原因见单独窗口。
+progress-avgcite-up-to-date = 已有 { $count } 个项目的年均引用是最新值，无需重复写入。
+progress-avgcite-failed-detail = 有 { $count } 个项目被跳过或写入失败，详细原因见单独窗口。
+
+# 年均引用：逐条原因
+avgcite-skip-no-citation-data = Extra 中没有可识别的引用记录（支持 “Citations: N (来源) [日期]” 和 “Citation Count: N (来源) [日期]”）
+avgcite-skip-no-publication-date = 条目的“日期”字段里没有可用的年份
+avgcite-skip-invalid-value = 计算结果不是有效数字，未写入
+avgcite-skip-already-up-to-date = Extra 中已存在完全相同的记录
+avgcite-skip-not-editable = 条目位于只读库中，无法修改
+avgcite-skip-save-failed = 写入失败：{ $detail }
+
+# 年均引用：跳过原因报告
+avgcite-report-window-title = 年均引用：未更新的条目
+avgcite-report-title = 年均引用：未更新的条目
+avgcite-report-summary = 有 { $count } 个项目未更新
+avgcite-report-hint = 每行列出条目以及未能更新的具体原因。
 
 # 引用查询失败详情
 failure-report-window-title = 引用查询失败详情
@@ -73,6 +89,7 @@ database-crossref = Crossref
 database-inspire = INSPIRE
 database-semanticscholar = SemanticScholar
 database-openalex = OpenAlex
+database-avgcite = 年均引用
 
 # Column and tooltip
 column-citations = 引用
