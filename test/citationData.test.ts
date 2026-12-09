@@ -156,6 +156,16 @@ test('parsePublicationDate reads month names and free-form text', () => {
   assert.deepEqual(parsePublicationDate('2020.05.15'), { year: 2020, month: 5, day: 15 })
 })
 
+test('parsePublicationDate reads patent-style RDF date strings', () => {
+  // The value Zotero exports from a patent's Issue Date field.
+  assert.deepEqual(parsePublicationDate('CN118351974-A 16 Jul 2024 G16C-020/30 202461 Chinese'), {
+    year: 2024,
+    month: 7,
+    day: 16,
+  })
+  assert.deepEqual(parsePublicationDate('CN10433242 11 Apr 2024'), { year: 2024, month: 4, day: 11 })
+})
+
 test('parsePublicationDate rejects impossible calendar dates instead of guessing', () => {
   // 2020-31-31 has a valid year but no valid month/day pair; the cascade must
   // fall back to the year rather than invent 31 December.

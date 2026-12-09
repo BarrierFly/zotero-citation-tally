@@ -75,6 +75,7 @@ After installation, the plugin adds its columns and menu entries. Citation data 
   - Items that cannot be updated are not dropped silently: the summary says how many were written, how many were already up to date, and how many were skipped, and a report lists the reason for each skipped item.
   - A read-only library item no longer cancels the rest of the batch.
   - The publication date is read from the item's `Date` field; month names and free-form text (`15 May 2020`, `2020年5月15日`, `05.2020`) are understood, and an undated year is used as a last resort.
+  - `Date` is a base field for patents, cases, and statutes (Zotero stores those in `Issue Date` / `Date Decided` / `Date Enacted`); those items are handled too.
 
 - **Retally outdated citations**: Tools menu → "Retally outdated item citations"
   - Runs the same outdated-item scan as the startup retally, but can be triggered at any time and works regardless of the automatic-update setting.

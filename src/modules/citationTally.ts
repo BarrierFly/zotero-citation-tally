@@ -649,11 +649,32 @@ class Core {
   /**
    * Extract publication date from a Zotero item's date field.
    * Returns year, month (1-12), and optionally day for precise age calculation.
+   *
+   * `date` is a base field for patents, cases, and statutes: Zotero stores those
+   * in a type-specific field (`issueDate`, `dateDecided`, `dateEnacted`) and
+   * `getField('date')` returns an empty string unless the base-field mapping is
+   * followed. Without the second read, every patent-style item was reported as
+   * "no usable year" even though its Date field was filled in.
+   *
    * @param item Zotero item
    * @returns Object with year, month, day fields, or null if unparseable
    */
   static getPublicationDate(item: Zotero.Item): { year: number; month: number; day: number | null } | null {
-    return parsePublicationDate(item.getField('date'))
+    let rawDate = ''
+    try {
+      rawDate = item.getField('date') || ''
+    } catch (e) {
+      ztoolkit.log('AvgCite debug - Could not read the date field:', item.id, e)
+    }
+    if (!rawDate) {
+      try {
+        // Third argument = includeBaseMapped, so patents read their issueDate.
+        rawDate = item.getField('date', false, true) || ''
+      } catch (e) {
+        ztoolkit.log('AvgCite debug - Could not read the mapped date field:', item.id, e)
+      }
+    }
+    return parsePublicationDate(rawDate)
   }
 
   /**
