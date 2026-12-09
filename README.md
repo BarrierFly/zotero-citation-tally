@@ -20,6 +20,7 @@ This is a plugin for [Zotero](https://www.zotero.org), a research source managem
 - **Visual integration** - Adds sortable "Citations", "FWCI", and "AvgCite/Yr" columns to the item list
 - **Multiple databases** - Queries Crossref, Semantic Scholar, INSPIRE, and OpenAlex
 - **Failure details** - Every failed item/source pair is reported with the HTTP status, network error, or other reason that caused the failure
+- **One window per action** - A run reuses its progress window for the result instead of opening a second one, and only one failure report can be open at a time
 - **Per-source updates** - Right-click menu entries update selected items from one source or from all configured sources
 - **Adaptive rate limiting** - Adjusts request delays when an API reports rate limiting
 - **Persistent storage** - Stores citation data in the item's Extra field, so it syncs with the library
@@ -137,6 +138,15 @@ A successful lookup clears the record for that source. Transient failures (netwo
 ### Failure Reporting
 
 Every failed item/source pair during a citation run is collected with a specific reason: the HTTP status or network error from the API, the identifier that was tried, a malformed response field, a rate limit, or a skipped automatic retry while not-found backoff is active. The progress window shows the reason as soon as it happens, and a scrollable report opens when the run finishes. Automatic retries that fail for the same reason are collapsed into one row with a `×N` count. The report also opens for silent fetch-on-add and startup/update runs when lookups fail.
+
+Background runs (fetch-on-add and the startup retally) only surface failures the user can act on: API errors, rate limits and internal errors. An item without a DOI or arXiv ID is an expected outcome for books and web pages, so it is logged rather than reported — a bulk import no longer pops a window per item. The manual menu actions always report every reason, because the user explicitly asked.
+
+### Window Behaviour
+
+- A run keeps its single progress window and rewrites its lines into the result, instead of closing it and opening a second summary window.
+- At most one failure report dialog exists at a time; a later report replaces the content of the open one.
+- Batch imports buffer their fetch-on-add failures and report them once, after the last item has settled.
+- No startup popup is shown, so opening an additional Zotero window does not flash one either.
 
 ### Data Storage
 

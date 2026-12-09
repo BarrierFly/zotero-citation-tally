@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
+  actionableBackgroundFailures,
   buildFailureReportHtml,
   escapeHtml,
   formatFailureLine,
   groupFailures,
+  isActionableBackgroundFailure,
   truncateText,
 } from '../src/modules/failureReportData.ts'
 
@@ -96,4 +98,26 @@ test('failure report HTML escapes untrusted text and shows repeated failures', (
   for (const header of ['Item', 'Source', 'Result', 'Reason']) {
     assert.ok(html.includes(header))
   }
+})
+
+test('background runs only surface failures the user can act on', () => {
+  // A bulk import of books and web pages has no DOI; that is expected and must
+  // not pop a window, while real API problems must still be reported.
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'no_identifier' })), false)
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'not_found' })), false)
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'backoff' })), false)
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'api_error' })), true)
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'rate_limited' })), true)
+  assert.equal(isActionableBackgroundFailure(failure({ status: 'item_error' })), true)
+
+  const kept = actionableBackgroundFailures([
+    failure({ status: 'no_identifier', source: 'crossref' }),
+    failure({ status: 'api_error', source: 'openalex' }),
+    failure({ status: 'not_found', source: 'inspire' }),
+    failure({ status: 'item_error', source: 'item' }),
+  ])
+  assert.deepEqual(
+    kept.map((entry) => entry.status),
+    ['api_error', 'item_error'],
+  )
 })

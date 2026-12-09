@@ -1,6 +1,3 @@
-startup-begin = 引用计数正在加载
-startup-finish = 引用计数已就绪
-startup-progress = [{ $percent }%] { $message }
 menuitem-label = 引用计数: 帮助工具样例
 menupopup-label = 引用计数: 弹出菜单
 menuitem-submenulabel = 引用计数

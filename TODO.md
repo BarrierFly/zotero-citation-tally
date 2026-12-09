@@ -20,3 +20,5 @@
 - `AvgCite` entries are keyed by the citation line's own date, so a re-run after
   a citation update with an unchanged date is reported as "already up to date"
   rather than writing a new line.
+- the skip/avgcite report reuses one dialog, so a user who wants to compare two
+  runs' reasons has to note them down before starting the second run.

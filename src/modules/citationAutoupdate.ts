@@ -3,6 +3,7 @@ import { getPref } from '../utils/prefs'
 
 import { DATABASE_IDS, parseExtra } from './citationData'
 import { getFailureSourceName, showFailureReport, truncateText } from './failureReport'
+import { actionableBackgroundFailures } from './failureReportData'
 import { Helpers, safeChangeLine, type StepReporter, updateItem } from './citationTally'
 import { IgnoredItemsStore } from './ignoredItems'
 
@@ -243,6 +244,36 @@ function closeProgressWindow(): void {
   autoUpdateProgressWindow = null
 }
 
+/**
+ * Replace the auto-update progress window's lines with the final summary.
+ *
+ * The run used to close the progress window and then open a separate
+ * completion window (and a report dialog), which left two to three top-level
+ * windows on screen for one Tools-menu click. The existing window is reused
+ * instead, so a run ends with exactly one window plus the report if needed.
+ */
+function showAutoUpdateSummary(
+  lines: { text: string; type: 'success' | 'fail' | 'default' | 'warning' }[],
+  closeTime: number,
+): void {
+  const win = autoUpdateProgressWindow
+  if (!win) return
+
+  try {
+    win.changeLine({ text: lines[0].text, type: lines[0].type, progress: 100, idx: AUTO_PROGRESS_LINE_STATUS })
+    const detail = lines.slice(1)
+    if (detail.length > 0) {
+      win.changeLine({ text: detail[0].text, type: detail[0].type, idx: AUTO_PROGRESS_LINE_STEP })
+      for (let i = 1; i < detail.length; i++) {
+        win.createLine({ text: detail[i].text, type: detail[i].type })
+      }
+    }
+    if (closeTime > 0) win.startCloseTimer(closeTime)
+  } catch (e) {
+    ztoolkit.log('Auto update: failed to update the summary window:', e)
+  }
+}
+
 function resetAutoUpdateState(): void {
   autoUpdateQueue = []
   autoUpdateIndex = 0
@@ -304,22 +335,15 @@ async function startAutomaticUpdate(silent: boolean = false, ignoreAutoUpdateMod
 
     if (itemsToUpdate.length === 0) {
       ztoolkit.log('Auto update: No items need updating')
-      closeProgressWindow()
       // Only report "up to date" for an explicit menu action; on startup it
-      // would just be noise.
-      if (!silent && ignoreAutoUpdateMode) {
-        const upToDateWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-          closeOnClick: true,
-          closeTime: 4000,
-        })
-        upToDateWindow
-          .createLine({
-            text: getString('auto-update-none'),
-            type: 'success',
-            progress: 100,
-          })
-          .show()
+      // would just be noise. Reuse the scanning window rather than opening a
+      // second one.
+      if (!silent && ignoreAutoUpdateMode && autoUpdateProgressWindow) {
+        showAutoUpdateSummary([{ text: getString('auto-update-none'), type: 'success' }], 4000)
+        autoUpdateProgressWindow = null
+        return
       }
+      closeProgressWindow()
       return
     }
 
@@ -347,19 +371,16 @@ async function startAutomaticUpdate(silent: boolean = false, ignoreAutoUpdateMod
     await processAutoUpdateQueue(silent)
   } catch (error) {
     ztoolkit.log('Auto update: Error getting items to update:', error)
-    closeProgressWindow()
-    if (!silent && addon.data.alive) {
-      const failureWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-        closeOnClick: true,
-        closeTime: 5000,
-      })
-      failureWindow
-        .createLine({
-          text: getString('auto-update-stopped', { args: { error: String(error) } }),
-          type: 'fail',
-          progress: 100,
-        })
-        .show()
+    if (!silent && addon.data.alive && autoUpdateProgressWindow) {
+      // Reuse the scanning window for the error instead of closing it and
+      // opening a separate failure window.
+      showAutoUpdateSummary(
+        [{ text: getString('auto-update-stopped', { args: { error: String(error) } }), type: 'fail' }],
+        5000,
+      )
+      autoUpdateProgressWindow = null
+    } else {
+      closeProgressWindow()
     }
   } finally {
     autoUpdateInProgress = false
@@ -472,40 +493,35 @@ function finishAutomaticUpdate(errorMessage?: string, silent: boolean = false) {
 
   autoUpdateInProgress = false
 
-  closeProgressWindow()
-
   const failures = autoFailures.slice()
-  if (failures.length > 0) {
-    showFailureReport(failures)
-  }
 
-  // Show completion message
-  if (!silent && addon.data.alive) {
-    const completionWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-      closeOnClick: true,
-      closeTime: 5000,
-    })
-
+  // One window for the whole run: the progress window turns into the summary
+  // instead of being closed and followed by a second completion window.
+  if (!silent && addon.data.alive && autoUpdateProgressWindow) {
+    const lines: { text: string; type: 'success' | 'fail' | 'default' | 'warning' }[] = []
     if (errorMessage) {
-      completionWindow.createLine({
-        text: getString('auto-update-stopped', { args: { error: errorMessage } }),
-        type: 'fail',
-        progress: 100,
-      })
+      lines.push({ text: getString('auto-update-stopped', { args: { error: errorMessage } }), type: 'fail' })
     } else {
-      completionWindow.createLine({
+      lines.push({
         text: getString('auto-update-completed', { args: { updated: updatedCount, total: totalCount } }),
         type: 'success',
-        progress: 100,
       })
     }
     if (failures.length > 0) {
-      completionWindow.createLine({
-        text: getString('progress-failures-detail', { args: { count: failures.length } }),
-        type: 'fail',
-      })
+      lines.push({ text: getString('progress-failures-detail', { args: { count: failures.length } }), type: 'fail' })
     }
-    completionWindow.show()
+    showAutoUpdateSummary(lines, 8000)
+    autoUpdateProgressWindow = null
+  } else {
+    closeProgressWindow()
+  }
+
+  if (failures.length > 0) {
+    // Startup retally runs in the background and is not a response to a user
+    // action, so only report failures worth acting on; "not found" for items
+    // that simply have no DOI is expected and stays in the debug log.
+    const reportable = silent ? failures : actionableBackgroundFailures(failures)
+    if (reportable.length > 0) showFailureReport(reportable)
   }
 
   // Reset state

@@ -22,6 +22,7 @@ import {
   trimExtraHistory,
 } from './citationData'
 import { formatFailureLine, getFailureSourceName, showFailureReport, truncateText } from './failureReport'
+import { actionableBackgroundFailures as filterActionableBackgroundFailures } from './failureReportData'
 import { getJson } from './http'
 import { IgnoredItemsStore } from './ignoredItems'
 
@@ -1316,6 +1317,51 @@ async function fetchOnAddItems(ids: number[]): Promise<void> {
   await updateNewItemsSilently(items)
 }
 
+/**
+ * Pending failures from fetch-on-add runs, reported together.
+ *
+ * A bulk import emits one `add` notification per item, and each one ran its own
+ * lookup and opened its own report dialog. Failures are now buffered and
+ * reported once, after the last add event has settled.
+ */
+let pendingAddFailures: FailureDetail[] = []
+let pendingAddReportTimer: ReturnType<typeof setTimeout> | null = null
+// How long to wait for more add events before reporting. A bulk import emits
+// its notifications within a few seconds; the timer restarts on every add.
+const ADD_REPORT_DELAY = 8000
+
+function queueFetchOnAddFailures(failures: FailureDetail[]): void {
+  if (failures.length === 0) return
+  pendingAddFailures.push(...failures)
+  if (pendingAddReportTimer) clearTimeout(pendingAddReportTimer)
+  pendingAddReportTimer = setTimeout(() => {
+    pendingAddReportTimer = null
+    const batch = pendingAddFailures
+    pendingAddFailures = []
+    if (batch.length > 0) showFailureReport(batch)
+  }, ADD_REPORT_DELAY)
+}
+
+/** Persist and drop buffered fetch-on-add failures (called on shutdown). */
+function flushFetchOnAddFailures(): void {
+  if (pendingAddReportTimer) {
+    clearTimeout(pendingAddReportTimer)
+    pendingAddReportTimer = null
+  }
+  pendingAddFailures = []
+}
+
+/**
+ * Filter background-run failures down to the ones worth a popup.
+ *
+ * A bulk import adds items without DOIs (books, web pages, theses). Reporting
+ * "no identifier" for each of them would pop a window after every import for a
+ * completely expected outcome, so only actionable failures are surfaced.
+ */
+function actionableBackgroundFailures(failures: FailureDetail[]): FailureDetail[] {
+  return filterActionableBackgroundFailures(failures)
+}
+
 async function updateNewItemsSilently(items: Zotero.Item[]): Promise<void> {
   const failures: FailureDetail[] = []
   for (const item of items) {
@@ -1334,8 +1380,9 @@ async function updateNewItemsSilently(items: Zotero.Item[]): Promise<void> {
       })
     }
   }
-  // One report for the whole add batch, not one popup per newly added item.
-  showFailureReport(failures)
+  // Buffer rather than open a dialog here: a batch import adds many items in a
+  // row and must not produce one report window per item.
+  queueFetchOnAddFailures(actionableBackgroundFailures(failures))
 }
 
 // Progress window tracking
@@ -1489,6 +1536,46 @@ function createStepProgressWindow(statusText: string, stepText: string): any {
     .show()
 }
 
+/** One line of the final summary window. */
+interface SummaryLine {
+  text: string
+  type?: 'success' | 'fail' | 'default' | 'warning'
+}
+
+/**
+ * Show the single end-of-run summary window.
+ *
+ * Every run used to close its progress window and then open a second one for
+ * the result, and a third dialog for failures — three separate top-level windows
+ * for one menu click. The progress window is now reused: its lines are replaced
+ * in place. `waitingForReport` keeps it open when a failure report will follow,
+ * so the summary stays readable next to the report instead of vanishing.
+ *
+ * @param win the still-open progress window (null when the run was silent)
+ * @param lines summary lines, first one is the headline result
+ * @param options.closeTime auto-close delay in ms, or -1 to keep it open
+ */
+function showSummaryInPlace(win: any, lines: SummaryLine[], options: { closeTime: number }): void {
+  if (!win || lines.length === 0) return
+
+  try {
+    // Line 0 is the progress bar; reuse it for the headline so the bar lands at
+    // 100% instead of sitting where the run stopped.
+    win.changeLine({ text: lines[0].text, type: lines[0].type || 'default', progress: 100, idx: 0 })
+    // Line 1 was the live step; turn it into the first detail line.
+    const detail = lines.slice(1)
+    if (detail.length > 0) {
+      win.changeLine({ text: detail[0].text, type: detail[0].type || 'default', idx: 1 })
+      for (let i = 1; i < detail.length; i++) {
+        win.createLine({ text: detail[i].text, type: detail[i].type || 'default' })
+      }
+    }
+    if (options.closeTime > 0) win.startCloseTimer(options.closeTime)
+  } catch (e) {
+    ztoolkit.log('Failed to update the summary window:', e)
+  }
+}
+
 /**
  * Reset the state of the citation count update process
  */
@@ -1568,7 +1655,28 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
 
   // Check if processing is complete
   if (currentIndex >= totalItems) {
-    if (progressWindow) {
+    const failures = manualFailures.slice()
+    manualFailures = []
+
+    if (!silent) {
+      // Reuse the progress window instead of closing it and opening a second
+      // one: one menu click must not leave a progress window, a result window
+      // and a report dialog behind.
+      const lines: SummaryLine[] = [
+        {
+          text: getString('progress-items-updated', { args: { count: updatedCount } }),
+          type: updatedCount > 0 ? 'success' : failures.length > 0 ? 'fail' : 'default',
+        },
+      ]
+      if (failures.length > 0) {
+        lines.push({
+          text: getString('progress-failures-detail', { args: { count: failures.length } }),
+          type: 'fail',
+        })
+      }
+      showSummaryInPlace(progressWindow, lines, { closeTime: failures.length > 0 ? 8000 : 5000 })
+      progressWindow = null
+    } else if (progressWindow) {
       try {
         progressWindow.close()
       } catch (e) {
@@ -1576,27 +1684,8 @@ function updateNextItem(operations?: string[] | string, silent: boolean = false,
       }
       progressWindow = null
     }
-    if (!silent) {
-      const successWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-        closeOnClick: true,
-        closeTime: 5000,
-      })
 
-      successWindow.createLine({
-        text: getString('progress-items-updated', { args: { count: updatedCount } }),
-        type: 'success',
-        progress: 100,
-      })
-      if (manualFailures.length > 0) {
-        successWindow.createLine({
-          text: getString('progress-failures-detail', { args: { count: manualFailures.length } }),
-          type: 'fail',
-        })
-      }
-      successWindow.show()
-    }
-    const failures = manualFailures.slice()
-    manualFailures = []
+    // Silent runs (fetch-on-add / automatic updates) only report real failures.
     showFailureReport(failures)
     return
   }
@@ -2452,40 +2541,32 @@ class UX {
       }
     }
 
-    try {
-      progressWindow.close()
-    } catch (e) {
-      ztoolkit.log('Failed to close progress window:', e)
-    }
-
     const failures: FailureDetail[] = [
       ...skipped.map(({ item, reason }) => avgCiteFailure(item, reason)),
       ...saveFailures.map(({ item, reason, error }) => avgCiteFailure(item, reason, error)),
     ]
 
-    const summaryWindow = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-      closeOnClick: true,
-      closeTime: failures.length > 0 ? -1 : 5000,
-    })
-    summaryWindow.createLine({
-      text: getString('progress-avgcite-updated', { args: { count: updatedCount } }),
-      type: updatedCount > 0 ? 'success' : failures.length > 0 ? 'fail' : 'default',
-      progress: 100,
-    })
+    // Same rule as the citation update: replace the progress window's lines
+    // instead of closing it and opening a second summary window.
+    const lines: SummaryLine[] = [
+      {
+        text: getString('progress-avgcite-updated', { args: { count: updatedCount } }),
+        type: updatedCount > 0 ? 'success' : failures.length > 0 ? 'fail' : 'default',
+      },
+    ]
     if (alreadyUpToDate > 0) {
-      summaryWindow.createLine({
+      lines.push({
         text: getString('progress-avgcite-up-to-date', { args: { count: alreadyUpToDate } }),
         type: 'default',
       })
     }
     if (failures.length > 0) {
-      summaryWindow.createLine({
+      lines.push({
         text: getString('progress-avgcite-failed-detail', { args: { count: failures.length } }),
         type: 'fail',
       })
     }
-    summaryWindow.show()
-    if (failures.length === 0) summaryWindow.startCloseTimer(5000)
+    showSummaryInPlace(progressWindow, lines, { closeTime: failures.length > 0 ? 8000 : 5000 })
 
     showFailureReport(failures, 'avgcite')
   }
@@ -2504,4 +2585,5 @@ export {
   safeChangeLine,
   scheduleMonthlyCleanup,
   stopMonthlyCleanup,
+  flushFetchOnAddFailures,
 }

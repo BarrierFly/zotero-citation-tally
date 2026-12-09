@@ -1,5 +1,12 @@
 import { startAutomaticUpdate, stopAutomaticUpdate } from './modules/citationAutoupdate'
-import { BasicRegistrar, scheduleMonthlyCleanup, stopMonthlyCleanup, UIRegistrar, UX } from './modules/citationTally'
+import {
+  BasicRegistrar,
+  flushFetchOnAddFailures,
+  scheduleMonthlyCleanup,
+  stopMonthlyCleanup,
+  UIRegistrar,
+  UX,
+} from './modules/citationTally'
 import { IgnoredItemsStore } from './modules/ignoredItems'
 /* PUBIGNORE 
 import {
@@ -11,7 +18,7 @@ import {
 } from './modules/examples'
 */
 import { registerPrefsScripts, validateDatabaseOrder } from './modules/preferenceScript'
-import { getString, initLocale } from './utils/locale'
+import { initLocale } from './utils/locale'
 // import { getPref } from './utils/prefs'
 import { createZToolkit } from './utils/ztoolkit'
 
@@ -88,19 +95,8 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
   // @ts-ignore This is a moz feature
   win.MozXULElement.insertFTLIfNeeded(`${addon.data.config.addonRef}-addon.ftl`)
 
-  const popupWin = new ztoolkit.ProgressWindow(addon.data.config.addonName, {
-    closeOnClick: true,
-    closeTime: -1,
-  })
-    .createLine({
-      text: getString('startup-begin'),
-      type: 'default',
-      progress: 0,
-    })
-    .show()
-
-  // No artificial startup delay: nothing is awaited here, so a sleep would only
-  // slow down Zotero startup and keep the progress window around.
+  // No startup progress window: it only flashed "loading → ready" and reappeared
+  // for every additional main window the user opened.
 
   // UIExampleFactory.registerStyleSheet(win) // PUBIGNORE
 
@@ -138,17 +134,6 @@ async function onMainWindowLoad(win: _ZoteroTypes.MainWindow): Promise<void> {
 
   // await Zotero.Promise.delay(1000)
 
-  try {
-    popupWin.changeLine({
-      progress: 100,
-      text: getString('startup-progress', { args: { percent: 100, message: getString('startup-finish') } }),
-    })
-    popupWin.startCloseTimer(1000)
-  } catch (e) {
-    // The user may have dismissed the window already (closeOnClick)
-    ztoolkit.log('Startup progress window already closed:', e)
-  }
-
   // addon.hooks.onDialogEvents('dialogExample')
 }
 
@@ -178,6 +163,14 @@ function onShutdown(): void {
     stopMonthlyCleanup()
   } catch (e) {
     ztoolkit.log('Failed to stop cleanup timer:', e)
+  }
+
+  try {
+    // Drop any buffered fetch-on-add failures; the plugin is going away and a
+    // report window opened now would outlive it.
+    flushFetchOnAddFailures()
+  } catch (e) {
+    ztoolkit.log('Failed to flush fetch-on-add report:', e)
   }
 
   try {

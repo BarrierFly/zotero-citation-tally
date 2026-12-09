@@ -73,6 +73,16 @@ export function getFailureReportStrings(count: number, scope: 'lookup' | 'avgcit
 }
 
 /**
+ * A single open report dialog, reused across runs.
+ *
+ * Each failing run used to open its own `ztoolkit.Dialog`. A bulk import (one
+ * add notification per item) then stacked one dialog per item on screen, and a
+ * manual run could leave two dialogs behind. There is now at most one report
+ * window at a time: a newer report replaces the content of the open one.
+ */
+let openReportDialog: { dialog: any; scope: 'lookup' | 'avgcite' } | null = null
+
+/**
  * Open a scrollable report listing every skipped/failed item of a run.
  * Never throws: a reporting failure must not abort an already-finished update.
  */
@@ -80,6 +90,30 @@ export function showFailureReport(failures: readonly FailureDetail[], scope: 'lo
   if (failures.length === 0 || !addon.data.alive) return
 
   try {
+    const html = buildFailureReportHtml(failures, getFailureReportStrings(failures.length, scope), getFailureSourceName)
+
+    // Replace the content of the report that is already on screen instead of
+    // stacking another dialog on top of it.
+    const existing = openReportDialog
+    if (existing) {
+      try {
+        const doc = existing.dialog.window?.document
+        const container = doc?.getElementById('citationtally-failure-report')
+        if (container) {
+          container.innerHTML = html
+          const title = getString(scope === 'avgcite' ? 'avgcite-report-window-title' : 'failure-report-window-title')
+          if (doc) doc.title = title
+          existing.scope = scope
+          existing.dialog.window.focus()
+          return
+        }
+      } catch (e) {
+        ztoolkit.log('Failed to refresh the open failure report:', e)
+      }
+      // The window is gone (closed by the user while we were writing to it).
+      openReportDialog = null
+    }
+
     const dialog = new ztoolkit.Dialog(1, 1)
     dialog.addCell(0, 0, {
       tag: 'div',
@@ -91,16 +125,13 @@ export function showFailureReport(failures: readonly FailureDetail[], scope: 'lo
         overflow: 'auto',
       },
       properties: {
-        innerHTML: buildFailureReportHtml(
-          failures,
-          getFailureReportStrings(failures.length, scope),
-          getFailureSourceName,
-        ),
+        innerHTML: html,
       },
     })
     dialog.setDialogData({
       unloadCallback: () => {
         addon.data.failureDialogs?.delete(dialog)
+        if (openReportDialog?.dialog === dialog) openReportDialog = null
       },
     })
     dialog.open(getString(scope === 'avgcite' ? 'avgcite-report-window-title' : 'failure-report-window-title'), {
@@ -111,6 +142,7 @@ export function showFailureReport(failures: readonly FailureDetail[], scope: 'lo
       fitContent: false,
     })
     addon.data.failureDialogs?.add(dialog)
+    openReportDialog = { dialog, scope }
   } catch (e) {
     ztoolkit.log('Failed to show citation failure report:', e)
   }

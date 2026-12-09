@@ -70,6 +70,24 @@ export function formatFailureLine(failure: FailureDetail, sourceName: string = f
   return `${failureItemLabel(failure)} — ${sourceName}: ${failure.reason}`
 }
 
+/**
+ * Whether a failure from a background run (fetch-on-add, startup retally) is
+ * worth interrupting the user with.
+ *
+ * A bulk import adds items without DOIs (books, web pages, theses). Reporting
+ * "no identifier" for each of them would pop a window after every import for a
+ * completely expected outcome. Only failures the user can act on — an API error,
+ * a rate limit, or a bug — are surfaced; the rest stay in the debug log.
+ */
+export function isActionableBackgroundFailure(failure: FailureDetail): boolean {
+  return failure.status === 'api_error' || failure.status === 'rate_limited' || failure.status === 'item_error'
+}
+
+/** Filter a background run's failures down to the ones worth a popup. */
+export function actionableBackgroundFailures(failures: readonly FailureDetail[]): FailureDetail[] {
+  return failures.filter(isActionableBackgroundFailure)
+}
+
 export interface FailureReportStrings {
   title: string
   summary: string

@@ -1,6 +1,3 @@
-startup-begin = Citation Tally is loading
-startup-finish = Citation Tally is ready
-startup-progress = [{ $percent }%] { $message }
 menuitem-label = Citation Tally: Helper Examples
 menupopup-label = Citation Tally: Menu
 menuitem-submenulabel = Citation Tally

@@ -109,7 +109,4 @@ export type FluentMessageId =
   | 'progress-step-querying'
   | 'progress-step-rate-limit'
   | 'progress-step-saving'
-  | 'startup-begin'
-  | 'startup-finish'
-  | 'startup-progress'
   | 'tooltip-citation-tallies';
